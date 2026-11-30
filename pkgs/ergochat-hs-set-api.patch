@@ -1,5 +1,24 @@
+From 57855bfddf45d995d9921ef71ad1e3443e1ce5a2 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 09:35:16 -0500
+Subject: [PATCH] Add a POST /v1/hs/set API endpoint for vhosts
+
+Services that manage accounts through the HTTP API had no way to set a
+vhost, which Ergo only did through an oper's HS SET.
+
+POST /v1/hs/set {accountName, vhost} runs what HS SET runs: the
+hostserv-enabled check, validateVhost (valid-regexp, max-length),
+AccountManager.VHostSet, which also re-hosts connected clients, and the
+LocalVhosts snomask. An empty vhost clears it, as HS DEL does. It
+answers the usual {success, errorCode} and is documented in
+docs/API.md.
+---
+ docs/API.md | 14 +++++++++++++
+ irc/api.go  | 57 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 71 insertions(+)
+
 diff --git a/docs/API.md b/docs/API.md
-index 2a75ec4..dd562c1 100644
+index 2a75ec46..dd562c13 100644
 --- a/docs/API.md
 +++ b/docs/API.md
 @@ -66,6 +66,20 @@ The response is a JSON object with fields:
@@ -24,7 +43,7 @@ index 2a75ec4..dd562c1 100644
  ----------
  
 diff --git a/irc/api.go b/irc/api.go
-index 2a6dc67..65c2c2a 100644
+index 2a6dc67c..65c2c2a8 100644
 --- a/irc/api.go
 +++ b/irc/api.go
 @@ -43,6 +43,9 @@ func newAPIHandler(server *Server) http.Handler {

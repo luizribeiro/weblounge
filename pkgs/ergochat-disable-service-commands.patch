@@ -1,5 +1,28 @@
+From 5a94850c1faa5969dfcbb7e134f14cf776474015 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 09:35:24 -0500
+Subject: [PATCH] Add accounts.disabled-service-commands
+
+Networks that manage accounts outside IRC need to stop users changing
+them with NS UNREGISTER, NS PASSWD or HS OFF, and Ergo had no
+per-command switch.
+
+Each command listed under accounts.disabled-service-commands, aliases
+included, is refused with the usual "disabled by the server
+administrators" notice and left out of HELP. Unknown services and
+commands fail the config at load, so a typo can't silently leave a
+command enabled.
+---
+ default.yaml         |  7 ++++++
+ irc/config.go        |  9 +++++++
+ irc/services.go      | 34 +++++++++++++++++++++++--
+ irc/services_test.go | 60 ++++++++++++++++++++++++++++++++++++++++++++
+ traditional.yaml     |  7 ++++++
+ 5 files changed, 115 insertions(+), 2 deletions(-)
+ create mode 100644 irc/services_test.go
+
 diff --git a/default.yaml b/default.yaml
-index ea1e502..090a36a 100644
+index ea1e5029..090a36af 100644
 --- a/default.yaml
 +++ b/default.yaml
 @@ -605,6 +605,13 @@ accounts:
@@ -17,7 +40,7 @@ index ea1e502..090a36a 100644
      # if unset, no user modes will be set by default
      # +i is invisible (a user's channels are hidden from whois replies)
 diff --git a/irc/config.go b/irc/config.go
-index ab53eb1..21f243b 100644
+index ab53eb12..21f243b9 100644
 --- a/irc/config.go
 +++ b/irc/config.go
 @@ -378,6 +378,10 @@ type AccountConfig struct {
@@ -44,7 +67,7 @@ index ab53eb1..21f243b 100644
  		saslCapValues := []string{"PLAIN", "EXTERNAL"}
  		if config.Accounts.AdvertiseSCRAM {
 diff --git a/irc/services.go b/irc/services.go
-index 8e243f4..90f8cc5 100644
+index 8e243f4b..90f8cc59 100644
 --- a/irc/services.go
 +++ b/irc/services.go
 @@ -46,6 +46,36 @@ type serviceCommand struct {
@@ -104,7 +127,7 @@ index 8e243f4..90f8cc5 100644
  			}
 diff --git a/irc/services_test.go b/irc/services_test.go
 new file mode 100644
-index 0000000..37991f1
+index 00000000..37991f12
 --- /dev/null
 +++ b/irc/services_test.go
 @@ -0,0 +1,60 @@
@@ -169,7 +192,7 @@ index 0000000..37991f1
 +	}
 +}
 diff --git a/traditional.yaml b/traditional.yaml
-index 8b9c396..dff0439 100644
+index 8b9c396d..dff04391 100644
 --- a/traditional.yaml
 +++ b/traditional.yaml
 @@ -577,6 +577,13 @@ accounts:

@@ -1,7 +1,9 @@
 # Concierge needs /v1/ns/passwd (2.18) and /v1/ns/saget and saset (2.19);
 # drop the version bump once nixpkgs ships them. nixpkgs builds Ergo
-# without SQLite, which keeps channel history across restarts.
-{ ergochat, fetchFromGitHub, fetchpatch }:
+# without SQLite, which keeps channel history across restarts. Each patch
+# is a branch of github.com/luizribeiro/ergo off this release, exported by
+# scripts/export-ergo-patches.
+{ ergochat, fetchFromGitHub }:
 
 ergochat.overrideAttrs (finalAttrs: old: {
   version = "2.19.1";
@@ -29,9 +31,6 @@ ergochat.overrideAttrs (finalAttrs: old: {
     ./ergochat-webpush-truncate.patch
     # Maintenance PINGs and MARKREADs went out at high urgency, which costs
     # phones battery. Upstream's PR #2471; drop it once a release has it.
-    (fetchpatch {
-      url = "https://github.com/ergochat/ergo/commit/9975d8dc0bff2f51e79b7307b9955da375a945fe.patch";
-      hash = "sha256-fLQisMdGqdD5CBlxhlN5sD2iMTWWlOhWl+rUkRU19Ec=";
-    })
+    ./ergochat-webpush-urgency.patch
   ];
 })

@@ -1,5 +1,18 @@
+From cfa8b84c1206ce742cbf52754bd036ac4e0cbdf7 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 09:35:27 -0500
+Subject: [PATCH] Push a truncated line when a message is too long for one
+
+With allow-truncation on, Ergo relays an overlong DM or highlight cut
+short, but the webpush code treated the cut as an error and sent no
+push at all. Push the truncated line instead, with a unit test.
+---
+ irc/webpush/webpush.go      |  5 +++--
+ irc/webpush/webpush_test.go | 43 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
 diff --git a/irc/webpush/webpush.go b/irc/webpush/webpush.go
-index dc0fb2b..f7d3d99 100644
+index dc0fb2b0..f7d3d99f 100644
 --- a/irc/webpush/webpush.go
 +++ b/irc/webpush/webpush.go
 @@ -109,9 +109,10 @@ func MakePushMessage(command, nuh, accountName, target string, msg utils.SplitMe
@@ -16,7 +29,7 @@ index dc0fb2b..f7d3d99 100644
  		return line[:len(line)-2], nil
  	} else {
 diff --git a/irc/webpush/webpush_test.go b/irc/webpush/webpush_test.go
-index dfc51b0..cda31b9 100644
+index dfc51b04..cda31b92 100644
 --- a/irc/webpush/webpush_test.go
 +++ b/irc/webpush/webpush_test.go
 @@ -4,6 +4,7 @@ import (

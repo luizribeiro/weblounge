@@ -1,6 +1,29 @@
+From cf0573697722f657aee6c2bf5f338e0715a54b7e Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 09:35:22 -0500
+Subject: [PATCH] Add a POST /v1/ns/erase API endpoint for accounts
+
+Services that manage accounts through the HTTP API had no way to delete
+one and disconnect its clients, which Ergo only did through an oper's
+NS ERASE.
+
+POST /v1/ns/erase {accountName} runs what NS ERASE runs,
+AccountManager.Unregister with erase set: every record of the account
+goes, the channels it founded are unregistered, and the clients logged
+in to it are disconnected. It answers INVALID_REQUEST for an empty name
+and ACCOUNT_DOES_NOT_EXIST when there is no record of the name, logs
+the erasure, sends the LocalAccounts snomask, and is documented in
+docs/API.md.
+---
+ docs/API.md | 13 +++++++++++++
+ irc/api.go  | 41 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/docs/API.md b/docs/API.md
+index 2a75ec46..2656481f 100644
 --- a/docs/API.md
 +++ b/docs/API.md
-@@ -91,6 +91,19 @@
+@@ -91,6 +91,19 @@ Each channel object has fields:
  * `registeredAt`: string, registration date/time of the channel (in ISO8601 format) if it is registered
  
  
@@ -20,9 +43,11 @@
  `/v1/ns/info`
  -------------
  
+diff --git a/irc/api.go b/irc/api.go
+index 2a6dc67c..dac775e0 100644
 --- a/irc/api.go
 +++ b/irc/api.go
-@@ -38,6 +38,7 @@
+@@ -38,6 +38,7 @@ func newAPIHandler(server *Server) http.Handler {
  	// /v1/ns: nickserv functionality
  	api.mux.HandleFunc("POST /v1/ns/info", api.handleAccountDetails)
  	api.mux.HandleFunc("POST /v1/ns/list", api.handleAccountList)
@@ -30,12 +55,10 @@
  	api.mux.HandleFunc("POST /v1/ns/passwd", api.handleNsPasswd)
  	api.mux.HandleFunc("POST /v1/ns/saregister", api.handleSaregister)
  	api.mux.HandleFunc("POST /v1/ns/saget", api.handleNsSaget)
-@@ -223,6 +224,46 @@
- 	}
- 
+@@ -225,6 +226,46 @@ func (a *ergoAPI) handleSaregister(w http.ResponseWriter, r *http.Request) {
  	a.writeJSONResponse(response, w, r)
-+}
-+
+ }
+ 
 +type apiNsEraseRequest struct {
 +	AccountName string `json:"accountName"`
 +}
@@ -74,6 +97,8 @@
 +	}
 +
 +	a.writeJSONResponse(response, w, r)
- }
- 
++}
++
  func (a *ergoAPI) handleNsPasswd(w http.ResponseWriter, r *http.Request) {
+ 	var request apiSaregisterRequest
+ 	if err := a.decodeJSONRequest(&request, w, r); err != nil {
