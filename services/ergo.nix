@@ -140,6 +140,9 @@ in
           hostserv = [ "on" "off" ];
         };
       };
+      # Our clients keep each member's settings, such as notification
+      # rules, under weblounge.org/, which other members mustn't read.
+      metadata.private-key-prefixes = [ "weblounge.org/" ];
       channels.auto-join = [ "#lounge" ];
       history = {
         persistent = {

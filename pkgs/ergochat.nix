@@ -32,5 +32,9 @@ ergochat.overrideAttrs (finalAttrs: old: {
     # Maintenance PINGs and MARKREADs went out at high urgency, which costs
     # phones battery. Upstream's PR #2471; drop it once a release has it.
     ./ergochat-webpush-urgency.patch
+    # Ergo shows every user's metadata to everyone; our clients keep
+    # per-account settings, such as notification rules, in keys only their
+    # owner may read. We plan to offer it upstream.
+    ./ergochat-private-metadata.patch
   ];
 })

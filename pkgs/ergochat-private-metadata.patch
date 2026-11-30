@@ -1,0 +1,911 @@
+From 97dd88491e0089d9d024b322c0eac16d0bc9b741 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 09:47:47 -0500
+Subject: [PATCH] add metadata.private-key-prefixes for owner-only user keys
+
+Every user metadata key was readable by everyone: GET, LIST, SYNC,
+change notifications, MONITOR and WHOIS all reported visibility `*`.
+Clients that sync per-account settings between a user's devices
+through metadata (e.g. notification rules) need keys that other users
+cannot read or change.
+
+User keys matching one of the configured prefixes are now private,
+which means owner-only for reading and writing: only the client that
+owns them, from any of its sessions (under multiclient, the account),
+can see or change them. Other users, operators included, get
+FAIL METADATA KEY_NO_PERMISSION from GET (whether or not the key is
+set, so its existence doesn't leak) and from SET or delete, an
+operator's CLEAR leaves the user's private keys in place, and the key
+is left out of LIST, SYNC, the sync on JOIN, subscriber and MONITOR
+notifications, and WHOIS. The owner gets the visibility token
+`private` instead of `*`, as the spec allows implementation-defined
+values. Channel metadata is unaffected, and with no prefixes
+configured nothing changes. Invalid prefixes are rejected whether or
+not metadata is enabled.
+
+All user-metadata emitters now go through playMetadataValues or
+metadataKeyVisibility, so a new read path can't skip the check.
+---
+ default.yaml         |   6 +
+ irc/client.go        |   2 +-
+ irc/config.go        |  34 +++-
+ irc/handlers.go      |  21 ++-
+ irc/metadata.go      | 110 +++++------
+ irc/metadata_test.go | 437 ++++++++++++++++++++++++++++++++++++++++++-
+ irc/monitor.go       |   4 +-
+ irc/server.go        |   6 +-
+ traditional.yaml     |   6 +
+ 9 files changed, 551 insertions(+), 75 deletions(-)
+
+diff --git a/default.yaml b/default.yaml
+index ea1e5029..b4fe5208 100644
+--- a/default.yaml
++++ b/default.yaml
+@@ -1177,6 +1177,12 @@ metadata:
+     enabled: true
+     # if this is true, only server operators with the `metadata` capability can edit metadata:
+     operator-only-modification: false
++    # user metadata keys starting with any of these prefixes (compared as plain
++    # strings) can only be read or changed by the user who owns them, not even
++    # by operators, e.g., for client settings that should sync across a user's
++    # devices. this does not apply to channel metadata:
++    #private-key-prefixes:
++    #    - "example.com/settings"
+     # how many keys can a client subscribe to?
+     max-subs: 100
+     # how many keys can be stored per entity?
+diff --git a/irc/client.go b/irc/client.go
+index 00b156eb..1b675147 100644
+--- a/irc/client.go
++++ b/irc/client.go
+@@ -853,7 +853,7 @@ func (client *Client) applyPreregMetadata(session *Session) {
+ 
+ 	target := client.Nick()
+ 	for k, v := range updates {
+-		broadcastMetadataUpdate(client.server, maps.Keys(friends), session, target, k, v, true)
++		broadcastMetadataUpdate(client.server, maps.Keys(friends), session, client, target, k, v, true)
+ 	}
+ }
+ 
+diff --git a/irc/config.go b/irc/config.go
+index ab53eb12..40b58936 100644
+--- a/irc/config.go
++++ b/irc/config.go
+@@ -563,6 +563,26 @@ type TorListenersConfig struct {
+ 	MaxConnectionsPerDuration int           `yaml:"max-connections-per-duration"`
+ }
+ 
++type MetadataConfig struct {
++	Enabled                  bool
++	OperatorOnlyModification bool           `yaml:"operator-only-modification"`
++	PrivateKeyPrefixes       []string       `yaml:"private-key-prefixes"`
++	MaxSubs                  int            `yaml:"max-subs"`
++	MaxKeys                  int            `yaml:"max-keys"`
++	MaxValueBytes            int            `yaml:"max-value-length"`
++	ClientThrottle           ThrottleConfig `yaml:"client-throttle"`
++}
++
++// IsPrivateKey returns whether a user's metadata key is visible only to that user
++func (conf *MetadataConfig) IsPrivateKey(key string) bool {
++	for _, prefix := range conf.PrivateKeyPrefixes {
++		if strings.HasPrefix(key, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
+ // Config defines the overall configuration.
+ type Config struct {
+ 	AllowEnvironmentOverrides bool `yaml:"allow-environment-overrides"`
+@@ -751,14 +771,7 @@ type Config struct {
+ 		} `yaml:"tagmsg-storage"`
+ 	}
+ 
+-	Metadata struct {
+-		Enabled                  bool
+-		OperatorOnlyModification bool           `yaml:"operator-only-modification"`
+-		MaxSubs                  int            `yaml:"max-subs"`
+-		MaxKeys                  int            `yaml:"max-keys"`
+-		MaxValueBytes            int            `yaml:"max-value-length"`
+-		ClientThrottle           ThrottleConfig `yaml:"client-throttle"`
+-	}
++	Metadata MetadataConfig
+ 
+ 	WebPush struct {
+ 		Enabled          bool
+@@ -1832,6 +1845,11 @@ func LoadConfig(filename string) (config *Config, err error) {
+ 		config.Server.capValues[caps.Metadata] = strings.Join(metadataValues, ",")
+ 		config.Server.capValues[caps.MetadataDraft2] = strings.Join(metadataValues, ",")
+ 	}
++	for _, prefix := range config.Metadata.PrivateKeyPrefixes {
++		if metadataKeyIsEvil(prefix) {
++			return nil, fmt.Errorf("Invalid metadata private-key-prefixes entry: %#v", prefix)
++		}
++	}
+ 
+ 	err = config.processExtjwt()
+ 	if err != nil {
+diff --git a/irc/handlers.go b/irc/handlers.go
+index 6cbcdb85..3a9d53f1 100644
+--- a/irc/handlers.go
++++ b/irc/handlers.go
+@@ -3386,7 +3386,8 @@ func metadataRegisteredHandler(client *Client, config *Config, subcommand string
+ 				return
+ 			}
+ 			// echo the value to the client whether or not there was a real update
+-			rb.Add(nil, server.name, RPL_KEYVALUE, client.Nick(), target, key, "*", value)
++			visibility, _ := metadataKeyVisibility(client, targetObj, key)
++			rb.Add(nil, server.name, RPL_KEYVALUE, client.Nick(), target, key, visibility, value)
+ 			if updated {
+ 				notifySubscribers(server, rb.session, targetObj, target, key, value, true)
+ 			}
+@@ -3404,7 +3405,7 @@ func metadataRegisteredHandler(client *Client, config *Config, subcommand string
+ 			return
+ 		}
+ 
+-		values := targetObj.ClearMetadata()
++		values := clearMetadata(client, targetObj)
+ 
+ 		playMetadataClear(rb, client.Nick(), target, values)
+ 
+@@ -3423,13 +3424,18 @@ func metadataRegisteredHandler(client *Client, config *Config, subcommand string
+ 				continue
+ 			}
+ 
++			visibility, visible := metadataKeyVisibility(client, targetObj, key)
++			if !visible {
++				noKeyPerms(key)
++				continue
++			}
++
+ 			val, ok := targetObj.GetMetadata(key)
+ 			if !ok {
+ 				rb.Add(nil, server.name, RPL_KEYNOTSET, client.Nick(), target, key, client.t("Key is not set"))
+ 				continue
+ 			}
+ 
+-			visibility := "*"
+ 			rb.Add(nil, server.name, RPL_KEYVALUE, client.Nick(), target, key, visibility, val)
+ 		}
+ 
+@@ -3439,7 +3445,7 @@ func metadataRegisteredHandler(client *Client, config *Config, subcommand string
+ 			return
+ 		}
+ 
+-		playMetadataList(rb, client.Nick(), target, targetObj.ListMetadata())
++		playMetadataList(rb, client.Nick(), targetObj, target, targetObj.ListMetadata())
+ 
+ 	case "sync":
+ 		if syncAll {
+@@ -3496,18 +3502,19 @@ func metadataUnregisteredHandler(client *Client, config *Config, subcommand stri
+ 				return
+ 			}
+ 			rb.session.metadataPreregVals[key] = value
+-			rb.Add(nil, server.name, RPL_KEYVALUE, "*", "*", key, "*", value)
++			visibility, _ := metadataKeyVisibility(client, client, key)
++			rb.Add(nil, server.name, RPL_KEYVALUE, "*", "*", key, visibility, value)
+ 		} else {
+ 			// unset
+ 			delete(rb.session.metadataPreregVals, key)
+ 			rb.Add(nil, server.name, RPL_KEYNOTSET, "*", "*", key, client.t("Key deleted"))
+ 		}
+ 	case "list":
+-		playMetadataList(rb, "*", "*", rb.session.metadataPreregVals)
++		playMetadataList(rb, "*", client, "*", rb.session.metadataPreregVals)
+ 	case "clear":
+ 		oldMetadata := rb.session.metadataPreregVals
+ 		rb.session.metadataPreregVals = nil
+-		playMetadataList(rb, "*", "*", oldMetadata)
++		playMetadataList(rb, "*", client, "*", oldMetadata)
+ 	case "sync":
+ 		rb.Add(nil, server.name, RPL_METADATASYNCLATER, "*", utils.SafeErrorParam(params[1]), "60", "Try again later") // lol
+ 	}
+diff --git a/irc/metadata.go b/irc/metadata.go
+index 4825f1ee..b874c384 100644
+--- a/irc/metadata.go
++++ b/irc/metadata.go
+@@ -14,6 +14,10 @@ import (
+ const (
+ 	// metadata key + value need to be relayable on a single IRC RPL_KEYVALUE line
+ 	maxCombinedMetadataLenBytes = 350
++
++	metadataVisibilityPublic = "*"
++	// visibility of user metadata keys that match `metadata.private-key-prefixes`
++	metadataVisibilityPrivate = "private"
+ )
+ 
+ var (
+@@ -48,18 +52,22 @@ func notifySubscribers(server *Server, session *Session, targetObj MetadataHaver
+ 		return // impossible
+ 	}
+ 
+-	broadcastMetadataUpdate(server, recipientSessions, session, targetName, key, value, set)
++	broadcastMetadataUpdate(server, recipientSessions, session, targetObj, targetName, key, value, set)
+ }
+ 
+-func broadcastMetadataUpdate(server *Server, sessions iter.Seq[*Session], originator *Session, target, key, value string, set bool) {
++func broadcastMetadataUpdate(server *Server, sessions iter.Seq[*Session], originator *Session, targetObj MetadataHaver, target, key, value string, set bool) {
+ 	for s := range sessions {
+ 		// don't notify the session that made the change
+ 		if s == originator || !s.isSubscribedTo(key) {
+ 			continue
+ 		}
++		visibility, visible := metadataKeyVisibility(s.client, targetObj, key)
++		if !visible {
++			continue
++		}
+ 
+ 		if set {
+-			s.Send(nil, server.name, RPL_KEYVALUE, "*", target, key, "*", value)
++			s.Send(nil, server.name, RPL_KEYVALUE, "*", target, key, visibility, value)
+ 		} else {
+ 			s.Send(nil, server.name, RPL_KEYNOTSET, "*", target, key, s.client.t("Key deleted"))
+ 		}
+@@ -70,14 +78,7 @@ func syncClientMetadata(server *Server, rb *ResponseBuffer, target *Client) {
+ 	batchId := rb.StartNestedBatch(nil, "metadata", target.Nick())
+ 	defer rb.EndNestedBatch(batchId)
+ 
+-	subs := rb.session.MetadataSubscriptions()
+-	values := target.ListMetadata()
+-	for k, v := range values {
+-		if subs.Has(k) {
+-			visibility := "*"
+-			rb.Add(nil, server.name, RPL_KEYVALUE, "*", target.Nick(), k, visibility, v)
+-		}
+-	}
++	playMetadataValues(rb, "*", target, target.Nick(), target.ListSubscribedMetadata(rb.session.MetadataSubscriptions()))
+ }
+ 
+ func syncChannelMetadata(server *Server, rb *ResponseBuffer, channel *Channel) {
+@@ -85,24 +86,11 @@ func syncChannelMetadata(server *Server, rb *ResponseBuffer, channel *Channel) {
+ 	defer rb.EndNestedBatch(batchId)
+ 
+ 	subs := rb.session.MetadataSubscriptions()
+-	chname := channel.Name()
+ 
+-	values := channel.ListMetadata()
+-	for k, v := range values {
+-		if subs.Has(k) {
+-			visibility := "*"
+-			rb.Add(nil, server.name, RPL_KEYVALUE, "*", chname, k, visibility, v)
+-		}
+-	}
++	playMetadataValues(rb, "*", channel, channel.Name(), channel.ListSubscribedMetadata(subs))
+ 
+ 	for _, client := range channel.Members() {
+-		values := client.ListMetadata()
+-		for k, v := range values {
+-			if subs.Has(k) {
+-				visibility := "*"
+-				rb.Add(nil, server.name, RPL_KEYVALUE, "*", client.Nick(), k, visibility, v)
+-			}
+-		}
++		playMetadataValues(rb, "*", client, client.Nick(), client.ListSubscribedMetadata(subs))
+ 	}
+ }
+ 
+@@ -122,14 +110,8 @@ func syncAllMetadata(server *Server, rb *ResponseBuffer) {
+ 	// include the client even if they have no channels
+ 	friendsWithMetadata[client] = client.ListSubscribedMetadata(subs)
+ 
+-	visibility := "*"
+-
+ 	for _, channel := range client.Channels() {
+-		chname := channel.Name()
+-		values := channel.ListSubscribedMetadata(subs)
+-		for k, v := range values {
+-			rb.Add(nil, server.name, RPL_KEYVALUE, "*", chname, k, visibility, v)
+-		}
++		playMetadataValues(rb, "*", channel, channel.Name(), channel.ListSubscribedMetadata(subs))
+ 
+ 		for _, member := range channel.Members() {
+ 			if _, ok := friendsWithMetadata[member]; !ok {
+@@ -147,42 +129,33 @@ func syncAllMetadata(server *Server, rb *ResponseBuffer) {
+ 	}
+ 
+ 	for friend, friendMetadata := range friendsWithMetadata {
+-		if friendMetadata == nil {
+-			continue
+-		}
+-		nick := friend.Nick()
+-		for k, v := range friendMetadata {
+-			rb.Add(nil, server.name, RPL_KEYVALUE, "*", nick, k, visibility, v)
+-		}
++		playMetadataValues(rb, "*", friend, friend.Nick(), friendMetadata)
+ 	}
+ }
+ 
+-func playMetadataList(rb *ResponseBuffer, nick, target string, values map[string]string) {
+-	batchId := rb.StartNestedBatch(nil, "metadata", target)
+-	defer rb.EndNestedBatch(batchId)
+-
++// playMetadataValues sends the subset of `values` (the metadata of `targetObj`)
++// that the recipient is allowed to see
++func playMetadataValues(rb *ResponseBuffer, nick string, targetObj MetadataHaver, target string, values map[string]string) {
+ 	for key, val := range values {
+-		visibility := "*"
+-		rb.Add(nil, rb.session.client.server.name, RPL_KEYVALUE, nick, target, key, visibility, val)
++		if visibility, visible := metadataKeyVisibility(rb.session.client, targetObj, key); visible {
++			rb.Add(nil, rb.session.client.server.name, RPL_KEYVALUE, nick, target, key, visibility, val)
++		}
+ 	}
+ }
+ 
+-func playMetadataClear(rb *ResponseBuffer, nick, target string, values map[string]string) {
++func playMetadataList(rb *ResponseBuffer, nick string, targetObj MetadataHaver, target string, values map[string]string) {
+ 	batchId := rb.StartNestedBatch(nil, "metadata", target)
+ 	defer rb.EndNestedBatch(batchId)
+ 
+-	for key := range values {
+-		rb.Add(nil, rb.session.client.server.name, RPL_KEYNOTSET, nick, target, key, rb.session.client.t("Metadata value cleared"))
+-	}
++	playMetadataValues(rb, nick, targetObj, target, values)
+ }
+ 
+-func playMetadataVerbBatch(rb *ResponseBuffer, target string, values map[string]string) {
++func playMetadataClear(rb *ResponseBuffer, nick, target string, values map[string]string) {
+ 	batchId := rb.StartNestedBatch(nil, "metadata", target)
+ 	defer rb.EndNestedBatch(batchId)
+ 
+-	for key, val := range values {
+-		visibility := "*"
+-		rb.Add(nil, rb.session.client.server.name, RPL_KEYVALUE, "*", target, key, visibility, val)
++	for key := range values {
++		rb.Add(nil, rb.session.client.server.name, RPL_KEYNOTSET, nick, target, key, rb.session.client.t("Metadata value cleared"))
+ 	}
+ }
+ 
+@@ -213,10 +186,28 @@ func metadataValueIsEvil(config *Config, key, value string) (failMsg string) {
+ }
+ 
+ func metadataCanIEditThisKey(client *Client, targetObj MetadataHaver, key string) bool {
+-	// no key-specific logic as yet
++	if _, visible := metadataKeyVisibility(client, targetObj, key); !visible {
++		return false
++	}
+ 	return metadataCanIEditThisTarget(client, targetObj)
+ }
+ 
++// clearMetadata clears the metadata of `targetObj` that `client` may edit,
++// returning the cleared values
++func clearMetadata(client *Client, targetObj MetadataHaver) map[string]string {
++	target, ok := targetObj.(*Client)
++	if !ok || client == target {
++		return targetObj.ClearMetadata()
++	}
++	cleared := make(map[string]string)
++	for key, value := range target.ListMetadata() {
++		if metadataCanIEditThisKey(client, target, key) && target.DeleteMetadata(key) {
++			cleared[key] = value
++		}
++	}
++	return cleared
++}
++
+ func metadataCanIEditThisTarget(client *Client, targetObj MetadataHaver) bool {
+ 	switch target := targetObj.(type) {
+ 	case *Client:
+@@ -228,6 +219,15 @@ func metadataCanIEditThisTarget(client *Client, targetObj MetadataHaver) bool {
+ 	}
+ }
+ 
++// metadataKeyVisibility returns the visibility token for `key` on `targetObj`
++// and whether `client` is allowed to see that key at all
++func metadataKeyVisibility(client *Client, targetObj MetadataHaver, key string) (visibility string, visible bool) {
++	if target, ok := targetObj.(*Client); ok && client.server.Config().Metadata.IsPrivateKey(key) {
++		return metadataVisibilityPrivate, client == target
++	}
++	return metadataVisibilityPublic, true
++}
++
+ func metadataCanISeeThisTarget(client *Client, targetObj MetadataHaver) bool {
+ 	switch target := targetObj.(type) {
+ 	case *Client:
+diff --git a/irc/metadata_test.go b/irc/metadata_test.go
+index c90dbcec..4bccabc6 100644
+--- a/irc/metadata_test.go
++++ b/irc/metadata_test.go
+@@ -1,6 +1,20 @@
+ package irc
+ 
+-import "testing"
++import (
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"testing"
++
++	"github.com/ergochat/irc-go/ircmsg"
++	"gopkg.in/yaml.v2"
++
++	"github.com/ergochat/ergo/irc/caps"
++	"github.com/ergochat/ergo/irc/languages"
++	"github.com/ergochat/ergo/irc/logger"
++	"github.com/ergochat/ergo/irc/utils"
++)
+ 
+ func TestKeyCheck(t *testing.T) {
+ 	cases := []struct {
+@@ -23,3 +37,424 @@ func TestKeyCheck(t *testing.T) {
+ 		}
+ 	}
+ }
++
++const (
++	testPrivateKey = "example.com/private/notify"
++	testPublicKey  = "example.com/url"
++)
++
++type metadataTestNetwork struct {
++	server  *Server
++	channel *Channel
++}
++
++func newMetadataTestNetwork(t *testing.T) *metadataTestNetwork {
++	lm, err := languages.NewManager(false, "", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	config := &Config{languageManager: lm}
++	config.Channels.MaxChannelsPerClient = 10
++	config.Metadata.Enabled = true
++	config.Metadata.PrivateKeyPrefixes = []string{"example.com/private/"}
++	config.Metadata.MaxSubs = 10
++	config.Metadata.MaxKeys = 10
++	logManager, err := logger.NewManager(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := &Server{name: "ergo.test", logger: logManager}
++	server.config.Store(config)
++	server.clients.Initialize()
++	server.monitorManager.Initialize()
++	channel := &Channel{
++		name:           "#test",
++		nameCasefolded: "#test",
++		server:         server,
++		members:        make(MemberSet),
++	}
++	return &metadataTestNetwork{server: server, channel: channel}
++}
++
++// addClient registers a client logged into `account` and joined to #test
++func (n *metadataTestNetwork) addClient(t *testing.T, nick, account string) *Client {
++	cfnick, err := CasefoldName(nick)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := &Client{
++		server:         n.server,
++		nick:           nick,
++		nickCasefolded: cfnick,
++		account:        account,
++		accountName:    account,
++		registered:     true,
++		channels:       make(ChannelSet),
++	}
++	n.server.clients.byNick[cfnick] = client
++	if _, err := client.addChannel(n.channel); err != nil {
++		t.Fatal(err)
++	}
++	n.channel.members.Add(client)
++	n.channel.regenerateMembersCache()
++	return client
++}
++
++// addSession attaches a draft/metadata session that subscribes to the test keys;
++// lines sent to it outside of a command response stay queued in its socket, see sentTo
++func (n *metadataTestNetwork) addSession(t *testing.T, client *Client) *Session {
++	socket := NewSocket(nil, 1<<20)
++	socket.writeLock.Lock()
++	session := &Session{client: client, socket: socket}
++	session.capabilities.Add(caps.Metadata)
++	client.sessions = append(client.sessions, session)
++	reply := runMetadata(session, "*", "SUB", testPrivateKey, testPublicKey)
++	if !slices.ContainsFunc(reply, func(msg ircmsg.Message) bool { return msg.Command == RPL_METADATASUBOK }) {
++		t.Fatalf("SUB failed: %v", reply)
++	}
++	return session
++}
++
++func makeMetadataOper(client *Client) {
++	capabs := make(utils.HashSet[string])
++	capabs.Add("metadata")
++	client.oper = &Oper{Name: "admin", Class: &OperClass{Capabilities: capabs}}
++}
++
++func runMetadata(session *Session, params ...string) []ircmsg.Message {
++	rb := NewResponseBuffer(session)
++	msg := ircmsg.MakeMessage(nil, "", "METADATA", params...)
++	metadataHandler(session.client.server, session.client, msg, rb)
++	return rb.messages
++}
++
++func sentTo(t *testing.T, session *Session) (result []ircmsg.Message) {
++	socket := session.socket
++	socket.Lock()
++	defer socket.Unlock()
++	for _, line := range socket.buffers {
++		msg, err := ircmsg.ParseLine(string(line))
++		if err != nil {
++			t.Fatal(err)
++		}
++		result = append(result, msg)
++	}
++	socket.buffers = nil
++	socket.totalLength = 0
++	return
++}
++
++// keyValues maps "<target> <key>" to the visibility of every
++// RPL_KEYVALUE, RPL_WHOISKEYVALUE and RPL_KEYNOTSET in msgs
++func keyValues(msgs []ircmsg.Message) map[string]string {
++	result := make(map[string]string)
++	for _, msg := range msgs {
++		switch msg.Command {
++		case RPL_KEYVALUE, RPL_WHOISKEYVALUE:
++			result[msg.Params[1]+" "+msg.Params[2]] = msg.Params[3]
++		case RPL_KEYNOTSET:
++			result[msg.Params[1]+" "+msg.Params[2]] = "unset"
++		}
++	}
++	return result
++}
++
++func assertKeyValues(t *testing.T, msgs []ircmsg.Message, expected map[string]string) {
++	t.Helper()
++	if actual := keyValues(msgs); !reflect.DeepEqual(actual, expected) {
++		t.Errorf("expected metadata %v, got %v", expected, actual)
++	}
++}
++
++func hasNoPermissionFail(msgs []ircmsg.Message, target, key string) bool {
++	return slices.ContainsFunc(msgs, func(msg ircmsg.Message) bool {
++		return msg.Command == "FAIL" && slices.Equal(msg.Params[:4], []string{"METADATA", "KEY_NO_PERMISSION", target, key})
++	})
++}
++
++type metadataTestUsers struct {
++	network                                         *metadataTestNetwork
++	alice, aliceElsewhere, bob, oper                *Client
++	phone, laptop, desktop, bobSession, operSession *Session
++}
++
++// alice has two sessions on one client (multiclient) and a separate client
++// on her account (as without multiclient), bob is an unprivileged user,
++// oper has the `metadata` capab; all of them share a channel
++func newMetadataTestUsers(t *testing.T) *metadataTestUsers {
++	n := newMetadataTestNetwork(t)
++	u := &metadataTestUsers{network: n}
++	u.alice = n.addClient(t, "alice", "alice")
++	u.phone = n.addSession(t, u.alice)
++	u.laptop = n.addSession(t, u.alice)
++	u.aliceElsewhere = n.addClient(t, "alice_", "alice")
++	u.desktop = n.addSession(t, u.aliceElsewhere)
++	u.bob = n.addClient(t, "bob", "bob")
++	u.bobSession = n.addSession(t, u.bob)
++	u.oper = n.addClient(t, "oper", "oper")
++	makeMetadataOper(u.oper)
++	u.operSession = n.addSession(t, u.oper)
++	return u
++}
++
++// others are the sessions that must never see alice's private keys
++func (u *metadataTestUsers) others() []*Session {
++	return []*Session{u.desktop, u.bobSession, u.operSession}
++}
++
++func (u *metadataTestUsers) setAliceKeys(t *testing.T) {
++	runMetadata(u.phone, "*", "SET", testPrivateKey, "highlights")
++	runMetadata(u.phone, "*", "SET", testPublicKey, "https://example.com")
++	for _, s := range []*Session{u.phone, u.laptop, u.desktop, u.bobSession, u.operSession} {
++		sentTo(t, s)
++	}
++}
++
++var (
++	alicesPrivateKey = map[string]string{"alice " + testPrivateKey: metadataVisibilityPrivate}
++	alicesPublicKey  = map[string]string{"alice " + testPublicKey: "*"}
++	alicesKeys       = map[string]string{
++		"alice " + testPrivateKey: metadataVisibilityPrivate,
++		"alice " + testPublicKey:  "*",
++	}
++	nothing = map[string]string{}
++)
++
++// loadMetadataTestConfig loads default.yaml, with a plaintext listener
++// standing in for its TLS ones, and the given metadata settings
++func loadMetadataTestConfig(t *testing.T, enabled bool, prefixes ...string) (*Config, error) {
++	defaultYAML, err := os.ReadFile("../default.yaml")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var raw map[string]any
++	if err := yaml.Unmarshal(defaultYAML, &raw); err != nil {
++		t.Fatal(err)
++	}
++	server := raw["server"].(map[any]any)
++	server["listeners"] = map[string]any{"127.0.0.1:6667": map[string]any{}}
++	raw["languages"].(map[any]any)["enabled"] = false
++	metadata := raw["metadata"].(map[any]any)
++	metadata["enabled"] = enabled
++	metadata["private-key-prefixes"] = prefixes
++	modified, err := yaml.Marshal(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	filename := filepath.Join(t.TempDir(), "ircd.yaml")
++	if err := os.WriteFile(filename, modified, 0600); err != nil {
++		t.Fatal(err)
++	}
++	return LoadConfig(filename)
++}
++
++func TestMetadataPrivateKeyConfig(t *testing.T) {
++	config, err := loadMetadataTestConfig(t, true, "example.com/private/", "secret")
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertEqual(config.Metadata.PrivateKeyPrefixes, []string{"example.com/private/", "secret"})
++	assertEqual(config.Metadata.IsPrivateKey("example.com/private/notify"), true)
++	assertEqual(config.Metadata.IsPrivateKey("secrets"), true)
++	assertEqual(config.Metadata.IsPrivateKey("example.com/url"), false)
++	assertEqual(config.Metadata.IsPrivateKey("example.com/private"), false)
++
++	config, err = loadMetadataTestConfig(t, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertEqual(config.Metadata.IsPrivateKey(testPrivateKey), false)
++
++	for _, enabled := range []bool{true, false} {
++		for _, bad := range []string{"", "Example.com/", "bad prefix"} {
++			if _, err := loadMetadataTestConfig(t, enabled, "ok/", bad); err == nil {
++				t.Errorf("accepted invalid private-key-prefixes entry %#v (enabled: %v)", bad, enabled)
++			}
++		}
++	}
++}
++
++func TestMetadataPrivateKeyBeforeRegistration(t *testing.T) {
++	n := newMetadataTestNetwork(t)
++	client := &Client{server: n.server, nick: "*"}
++	session := &Session{client: client}
++	client.sessions = []*Session{session}
++
++	private := map[string]string{"* " + testPrivateKey: metadataVisibilityPrivate}
++	assertKeyValues(t, runMetadata(session, "*", "SET", testPrivateKey, "highlights"), private)
++	assertKeyValues(t, runMetadata(session, "*", "LIST"), private)
++}
++
++func TestMetadataPrivateKeyGet(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	assertKeyValues(t, runMetadata(u.laptop, "*", "GET", testPrivateKey, testPublicKey), alicesKeys)
++
++	for _, s := range u.others() {
++		reply := runMetadata(s, "alice", "GET", testPrivateKey, testPublicKey)
++		assertKeyValues(t, reply, alicesPublicKey)
++		if !hasNoPermissionFail(reply, "alice", testPrivateKey) {
++			t.Errorf("expected KEY_NO_PERMISSION, got %v", reply)
++		}
++	}
++
++	// whether a private key is set must not leak either
++	runMetadata(u.phone, "*", "SET", testPrivateKey)
++	reply := runMetadata(u.bobSession, "alice", "GET", testPrivateKey)
++	assertKeyValues(t, reply, nothing)
++	if !hasNoPermissionFail(reply, "alice", testPrivateKey) {
++		t.Errorf("expected KEY_NO_PERMISSION for unset key, got %v", reply)
++	}
++}
++
++func TestMetadataPrivateKeyList(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	assertKeyValues(t, runMetadata(u.laptop, "*", "LIST"), alicesKeys)
++	for _, s := range u.others() {
++		assertKeyValues(t, runMetadata(s, "alice", "LIST"), alicesPublicKey)
++	}
++}
++
++func TestMetadataPrivateKeyClearByOper(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	assertKeyValues(t, runMetadata(u.operSession, "alice", "CLEAR"), map[string]string{
++		"alice " + testPublicKey: "unset",
++	})
++	assertEqual(u.alice.ListMetadata(), map[string]string{testPrivateKey: "highlights"})
++}
++
++func TestMetadataPrivateKeySetByOper(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	for _, params := range [][]string{
++		{"alice", "SET", testPrivateKey, "everything"},
++		{"alice", "SET", testPrivateKey},
++	} {
++		reply := runMetadata(u.operSession, params...)
++		assertKeyValues(t, reply, nothing)
++		if !hasNoPermissionFail(reply, "alice", testPrivateKey) {
++			t.Errorf("expected KEY_NO_PERMISSION for %v, got %v", params, reply)
++		}
++	}
++	assertKeyValues(t, sentTo(t, u.laptop), nothing)
++	value, _ := u.alice.GetMetadata(testPrivateKey)
++	assertEqual(value, "highlights")
++
++	assertKeyValues(t, runMetadata(u.operSession, "alice", "SET", testPublicKey, "https://example.org"), alicesPublicKey)
++}
++
++func TestMetadataPrivateKeySetNotifications(t *testing.T) {
++	u := newMetadataTestUsers(t)
++
++	assertKeyValues(t, runMetadata(u.phone, "*", "SET", testPrivateKey, "highlights"), alicesPrivateKey)
++	assertKeyValues(t, sentTo(t, u.laptop), alicesPrivateKey)
++	assertKeyValues(t, sentTo(t, u.phone), nothing)
++	for _, s := range u.others() {
++		assertKeyValues(t, sentTo(t, s), nothing)
++	}
++
++	runMetadata(u.phone, "*", "SET", testPrivateKey)
++	assertKeyValues(t, sentTo(t, u.laptop), map[string]string{"alice " + testPrivateKey: "unset"})
++	for _, s := range u.others() {
++		assertKeyValues(t, sentTo(t, s), nothing)
++	}
++
++	runMetadata(u.phone, "*", "SET", testPublicKey, "https://example.com")
++	for _, s := range u.others() {
++		assertKeyValues(t, sentTo(t, s), alicesPublicKey)
++	}
++}
++
++func TestMetadataPrivateKeyOwnerNewConnection(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	// the SUB reply asks the client to sync *ALL
++	tablet := u.network.addSession(t, u.alice)
++	assertKeyValues(t, runMetadata(tablet, caps.MetadataSyncAllTarget, "SYNC"), alicesKeys)
++
++	runMetadata(u.phone, "*", "SET", testPrivateKey, "everything")
++	assertKeyValues(t, sentTo(t, tablet), alicesPrivateKey)
++}
++
++func TestMetadataPrivateKeyPreregNotifications(t *testing.T) {
++	u := newMetadataTestUsers(t)
++
++	// a new connection attaching to alice's client with values set before registration
++	attaching := u.network.addSession(t, u.alice)
++	attaching.metadataPreregVals = map[string]string{testPrivateKey: "highlights"}
++	u.alice.applyPreregMetadata(attaching)
++
++	assertKeyValues(t, sentTo(t, u.laptop), alicesPrivateKey)
++	for _, s := range u.others() {
++		assertKeyValues(t, sentTo(t, s), nothing)
++	}
++}
++
++func TestMetadataPrivateKeySync(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	for session, expected := range map[*Session]map[string]string{
++		u.laptop:      alicesKeys,
++		u.desktop:     alicesPublicKey,
++		u.bobSession:  alicesPublicKey,
++		u.operSession: alicesPublicKey,
++	} {
++		assertKeyValues(t, runMetadata(session, caps.MetadataSyncAllTarget, "SYNC"), expected)
++		assertKeyValues(t, runMetadata(session, "alice", "SYNC"), expected)
++
++		// as on JOIN
++		rb := NewResponseBuffer(session)
++		syncChannelMetadata(u.network.server, rb, u.network.channel)
++		assertKeyValues(t, rb.messages, expected)
++	}
++}
++
++func TestMetadataPrivateKeyMonitor(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++	monitors := &u.network.server.monitorManager
++	for _, s := range u.others() {
++		if err := monitors.Add(s, "alice", 10); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	monitors.AlertAbout("alice", "alice", true, u.alice)
++
++	for _, s := range u.others() {
++		assertKeyValues(t, sentTo(t, s), alicesPublicKey)
++	}
++}
++
++func TestMetadataPrivateKeyWhois(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.setAliceKeys(t)
++
++	for session, expected := range map[*Session]map[string]string{
++		u.laptop:      alicesKeys,
++		u.desktop:     alicesPublicKey,
++		u.bobSession:  alicesPublicKey,
++		u.operSession: alicesPublicKey,
++	} {
++		rb := NewResponseBuffer(session)
++		session.client.getWhoisOf(u.alice, false, rb)
++		assertKeyValues(t, rb.messages, expected)
++	}
++}
++
++func TestMetadataPrivateKeyChannelTarget(t *testing.T) {
++	u := newMetadataTestUsers(t)
++	u.network.channel.SetMetadata(testPrivateKey, "channel values stay public", 10)
++
++	rb := NewResponseBuffer(u.bobSession)
++	syncChannelMetadata(u.network.server, rb, u.network.channel)
++	assertKeyValues(t, rb.messages, map[string]string{"#test " + testPrivateKey: "*"})
++}
+diff --git a/irc/monitor.go b/irc/monitor.go
+index 7fff434b..8ed66955 100644
+--- a/irc/monitor.go
++++ b/irc/monitor.go
+@@ -72,7 +72,9 @@ func (manager *MonitorManager) AlertAbout(nick, cfnick string, online bool, clie
+ 			batchID := rb.StartNestedBatch(nil, "metadata", nick)
+ 			for key := range subs {
+ 				if val, ok := metadata[key]; ok {
+-					rb.Add(nil, client.server.name, RPL_KEYVALUE, "*", nick, key, "*", val)
++					if visibility, visible := metadataKeyVisibility(session.client, client, key); visible {
++						rb.Add(nil, client.server.name, RPL_KEYVALUE, "*", nick, key, visibility, val)
++					}
+ 				}
+ 			}
+ 			rb.EndNestedBatch(batchID)
+diff --git a/irc/server.go b/irc/server.go
+index 03d192fb..bd499620 100644
+--- a/irc/server.go
++++ b/irc/server.go
+@@ -528,7 +528,7 @@ func (server *Server) playRegistrationBurst(session *Session) {
+ 		rb.Add(nil, d.nickMask, "SETNAME", d.realname)
+ 	}
+ 	if session.capabilities.Has(caps.Metadata) {
+-		playMetadataVerbBatch(rb, d.nick, c.ListMetadata())
++		playMetadataList(rb, "*", c, d.nick, c.ListMetadata())
+ 	}
+ 	if d.account != "" && session.capabilities.Has(caps.Persistence) {
+ 		reportPersistenceStatus(c, rb, false)
+@@ -680,7 +680,9 @@ func (client *Client) getWhoisOf(target *Client, hasPrivs bool, rb *ResponseBuff
+ 	}
+ 	if rb.session.capabilities.Has(caps.Metadata) {
+ 		for key, value := range target.ListMetadata() {
+-			rb.Add(nil, client.server.name, RPL_WHOISKEYVALUE, cnick, tnick, key, "*", value)
++			if visibility, visible := metadataKeyVisibility(client, target, key); visible {
++				rb.Add(nil, client.server.name, RPL_WHOISKEYVALUE, cnick, tnick, key, visibility, value)
++			}
+ 		}
+ 	}
+ }
+diff --git a/traditional.yaml b/traditional.yaml
+index 8b9c396d..8a7b1f96 100644
+--- a/traditional.yaml
++++ b/traditional.yaml
+@@ -1148,6 +1148,12 @@ metadata:
+     enabled: true
+     # if this is true, only server operators with the `metadata` capability can edit metadata:
+     operator-only-modification: false
++    # user metadata keys starting with any of these prefixes (compared as plain
++    # strings) can only be read or changed by the user who owns them, not even
++    # by operators, e.g., for client settings that should sync across a user's
++    # devices. this does not apply to channel metadata:
++    #private-key-prefixes:
++    #    - "example.com/settings"
+     # how many keys can a client subscribe to?
+     max-subs: 100
+     # how many keys can be stored per entity?

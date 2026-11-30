@@ -123,3 +123,34 @@ with subtest("a member may keep push subscriptions on ten devices, and no more")
     registered = re.findall(r" WEBPUSH REGISTER (\S+) ", replies)
     assert registered == devices[:10], replies
     assert f"FAIL WEBPUSH MAX_REGISTRATIONS REGISTER {devices[10]} " in replies, replies
+
+with subtest("a member's weblounge.org/ metadata reaches only their own connections"):
+    notify = "weblounge.org/notify"
+
+    def listen(log: str, account: Account) -> None:
+        """A connection that subscribes to notify and url and records what Ergo sends it."""
+        commands = ["CAP REQ draft/metadata-2", f"METADATA * SUB {notify} url"]
+        client.succeed(f"{irc_command(*commands, linger='60', **account)} >{log} 2>&1 &")
+        name = account["account"]
+        client.wait_until_succeeds(f"grep -q ' 770 {name} ' {log}", timeout=30)
+
+    listen("/tmp/alice-tablet.log", alice)
+    listen("/tmp/bob.log", bob)
+    owned = irc(
+        f"METADATA * SET {notify} highlights-only",
+        "METADATA * SET url https://example.com",
+        f"METADATA * GET {notify}",
+        **alice,
+    )
+    assert re.search(rf" 761 alice alice {notify} private :?highlights-only$", owned, re.M), owned
+
+    seen = irc(f"METADATA alice GET {notify} url", "METADATA alice LIST", **bob)
+    assert f"FAIL METADATA KEY_NO_PERMISSION alice {notify} " in seen, seen
+    assert "highlights-only" not in seen, seen
+    assert re.search(r" 761 bob alice url \* :?https://example.com$", seen, re.M), seen
+
+    tablet_line = f" 761 \\* alice {notify} private :?highlights-only$"
+    client.wait_until_succeeds(f"grep -Eq '{tablet_line}' /tmp/alice-tablet.log", timeout=30)
+    # Ergo sends bob alice's changes in order, so a leaked notify would come before url.
+    client.wait_until_succeeds("grep -q ' 761 \\* alice url ' /tmp/bob.log", timeout=30)
+    assert "highlights-only" not in client.succeed("cat /tmp/bob.log")
