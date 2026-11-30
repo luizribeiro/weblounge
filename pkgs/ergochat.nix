@@ -32,6 +32,10 @@ ergochat.overrideAttrs (finalAttrs: old: {
     # Maintenance PINGs and MARKREADs went out at high urgency, which costs
     # phones battery. Upstream's PR #2471; drop it once a release has it.
     ./ergochat-webpush-urgency.patch
+    # A member's queue holds 16 pushes and Ergo silently dropped the rest;
+    # this logs the drops, so we can size the queue from real numbers. We
+    # plan to offer it upstream.
+    ./ergochat-push-queue-drops.patch
     # A name inside a longer word or a URL, as in "lulu" for lu, counted as
     # a mention and pushed. We plan to offer it upstream.
     ./ergochat-highlight-word-boundary.patch

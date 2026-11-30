@@ -1,0 +1,182 @@
+From 0dd8d8af564666bfbe6fbbd9016124677a92cd94 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:51:37 -0500
+Subject: [PATCH] log dropped web pushes
+
+Each client's push queue holds 16 messages, and a push that arrives
+while it's full is dropped, counted in pushQueue.dropped and reported
+nowhere. Operators had no way to tell that a slow push service, or a
+burst of channel messages, was costing a user notifications.
+
+Log a warning naming the account, with the running total of its
+dropped pushes, at most once a minute per client, through the same
+GenericThrottle that limits account registrations.
+---
+ irc/client.go      | 21 ++++++++++-
+ irc/client_test.go | 93 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 113 insertions(+), 1 deletion(-)
+
+diff --git a/irc/client.go b/irc/client.go
+index 00b156eb..3c3767c1 100644
+--- a/irc/client.go
++++ b/irc/client.go
+@@ -51,6 +51,8 @@ const (
+ 	// should be long enough to handle multiple notifications in rapid succession,
+ 	// short enough that it doesn't waste a lot of RAM per client
+ 	pushQueueLengthPerClient = 16
++	// log a client's dropped pushes at most this often
++	pushDropLogInterval = time.Minute
+ )
+ 
+ var (
+@@ -2036,6 +2038,9 @@ type pushQueue struct {
+ 	queue      chan pushMessage
+ 	once       sync.Once
+ 	dropped    atomic.Uint64
++
++	dropLogLock     sync.Mutex
++	dropLogThrottle connection_limits.GenericThrottle
+ }
+ 
+ func (c *Client) ensurePushInitialized() {
+@@ -2045,6 +2050,18 @@ func (c *Client) ensurePushInitialized() {
+ func (c *Client) initializePush() {
+ 	// allocate the queue
+ 	c.pushQueue.queue = make(chan pushMessage, pushQueueLengthPerClient)
++	c.pushQueue.dropLogThrottle = connection_limits.GenericThrottle{
++		Duration: pushDropLogInterval,
++		Limit:    1,
++	}
++}
++
++func (q *pushQueue) recordDrop() (total uint64, shouldLog bool) {
++	total = q.dropped.Add(1)
++	q.dropLogLock.Lock()
++	defer q.dropLogLock.Unlock()
++	throttled, _ := q.dropLogThrottle.Touch()
++	return total, !throttled
+ }
+ 
+ func (client *Client) dispatchPushMessage(msg pushMessage) {
+@@ -2056,7 +2073,9 @@ func (client *Client) dispatchPushMessage(msg pushMessage) {
+ 			go client.pushWorker()
+ 		}
+ 	default:
+-		client.pushQueue.dropped.Add(1)
++		if total, shouldLog := client.pushQueue.recordDrop(); shouldLog {
++			client.server.logger.Warning("webpush", "push queue full, dropped push for account", client.AccountName(), fmt.Sprintf("%d dropped in total", total))
++		}
+ 	}
+ }
+ 
+diff --git a/irc/client_test.go b/irc/client_test.go
+index ca4c2619..075b4ffc 100644
+--- a/irc/client_test.go
++++ b/irc/client_test.go
+@@ -5,9 +5,15 @@ package irc
+ 
+ import (
+ 	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/ergochat/ergo/irc/languages"
++	"github.com/ergochat/ergo/irc/logger"
+ 	"github.com/ergochat/ergo/irc/utils"
+ )
+ 
+@@ -131,3 +137,90 @@ func TestWhoFields(t *testing.T) {
+ 		t.Error("failed to set and get")
+ 	}
+ }
++
++func newPushTestClient(t *testing.T) (client *Client, logFile string) {
++	logFile = filepath.Join(t.TempDir(), "ircd.log")
++	logManager, err := logger.NewManager([]logger.LoggingConfig{{
++		MethodFile: true,
++		Filename:   logFile,
++		Types:      []string{"*"},
++		Level:      logger.LogWarning,
++	}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := &Server{logger: logManager}
++	client = &Client{server: server, accountName: "Alice"}
++	// hold the worker lock, as a worker stuck on a slow push service would
++	client.ensurePushInitialized()
++	client.pushQueue.workerLock.Lock()
++	return client, logFile
++}
++
++func burstPushes(client *Client, count int) {
++	for i := 0; i < count; i++ {
++		client.dispatchPushMessage(pushMessage{msg: []byte("PRIVMSG #chat :hi")})
++	}
++}
++
++func readLogLines(t *testing.T, logFile string) []string {
++	contents, err := os.ReadFile(logFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return strings.FieldsFunc(string(contents), func(r rune) bool { return r == '\n' })
++}
++
++func TestPushQueueDropsAreLogged(t *testing.T) {
++	client, logFile := newPushTestClient(t)
++
++	burstPushes(client, pushQueueLengthPerClient+4)
++
++	if dropped := client.pushQueue.dropped.Load(); dropped != 4 {
++		t.Errorf("dropped %d pushes, expected 4", dropped)
++	}
++	lines := readLogLines(t, logFile)
++	if len(lines) != 1 {
++		t.Fatalf("expected one log line for the burst, got %q", lines)
++	}
++	if !strings.Contains(lines[0], "Alice") || !strings.Contains(lines[0], "1 dropped in total") {
++		t.Errorf("log line should name the account and the running total: %q", lines[0])
++	}
++}
++
++func TestPushQueueFloodIsRateLimited(t *testing.T) {
++	client, logFile := newPushTestClient(t)
++
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			burstPushes(client, 100)
++		}()
++	}
++	wg.Wait()
++
++	if dropped := client.pushQueue.dropped.Load(); dropped != 800-pushQueueLengthPerClient {
++		t.Errorf("dropped %d pushes, expected %d", dropped, 800-pushQueueLengthPerClient)
++	}
++	if lines := readLogLines(t, logFile); len(lines) != 1 {
++		t.Errorf("a flood should log once per interval, got %d lines", len(lines))
++	}
++}
++
++func TestPushQueueLogsAgainAfterInterval(t *testing.T) {
++	client, logFile := newPushTestClient(t)
++
++	burstPushes(client, pushQueueLengthPerClient+4)
++	client.pushQueue.dropLogThrottle.Start = time.Now().Add(-pushDropLogInterval - time.Second)
++	burstPushes(client, 10)
++
++	lines := readLogLines(t, logFile)
++	if len(lines) != 2 {
++		t.Fatalf("expected a log line per interval, got %q", lines)
++	}
++	if !strings.Contains(lines[1], "5 dropped in total") {
++		t.Errorf("second log line should carry the running total: %q", lines[1])
++	}
++}

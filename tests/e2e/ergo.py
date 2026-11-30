@@ -245,3 +245,17 @@ with subtest("on mentions only, a name inside a longer word or a URL isn't a men
     assert_pushes_to_dora(9)
     bob_says("#den :not doradora: you, dora")
     assert_pushes_to_dora(10)
+
+with subtest("a burst a stalled push service can't keep up with logs the dropped pushes once, naming the member"):
+    erin: Account = {"account": "erin", "password": "a-busy-channel"}
+    register(**erin)
+    irc("JOIN #burst", f"WEBPUSH REGISTER https://push.test/erin {keys}", **erin)
+    client.wait_until_succeeds(f"grep -q 'POST /erin ' {pushes_log}", timeout=60)
+    irc("JOIN #burst", **bob)
+    # A stopped nginx still accepts connections, so each push hangs until Ergo's timeout.
+    client.succeed("systemctl kill --signal=STOP nginx")
+    bob_says(*[f"#burst :line {n}" for n in range(30)])
+    dropped = "journalctl -u ergochat -o cat | grep -c 'push queue full, dropped push for account : erin : '"
+    credenza.wait_until_succeeds(dropped, timeout=60)
+    assert credenza.succeed(dropped).strip() == "1", credenza.succeed("journalctl -u ergochat -o cat | grep webpush")
+    client.succeed("systemctl kill --signal=CONT nginx")
