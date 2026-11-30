@@ -1,0 +1,1404 @@
+From 890bed14e9b19a41f5a438258fe77c5e06923daf Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 09:56:03 -0500
+Subject: [PATCH 1/6] add irc/notifyrules for per-account push notification
+ rules
+
+Push notifications follow one hard-coded rule: every DM, and channel
+messages that mention the account. Users want more than that for a
+quiet channel they follow closely and less for a busy one, and a phone
+can't drop a push it has received, so the choice has to be made where
+the push is sent.
+
+This package reads the rules weblounge.org clients store in the user's
+`weblounge.org/notify` metadata key (a network level, per-conversation
+levels and mutes) and decides whether a line notifies. It's pure and
+isn't wired into anything yet.
+
+testdata/cases.json is a language-neutral fixture shared with the
+clients' implementation of the same format, so both sides read and
+decide alike; Ergo runs its decode, decide and mention cases.
+---
+ irc/notifyrules/notifyrules.go      | 186 ++++++++++++++++++++++++++
+ irc/notifyrules/notifyrules_test.go | 198 ++++++++++++++++++++++++++++
+ irc/notifyrules/testdata/README.md  |  52 ++++++++
+ irc/notifyrules/testdata/cases.json | 103 +++++++++++++++
+ 4 files changed, 539 insertions(+)
+ create mode 100644 irc/notifyrules/notifyrules.go
+ create mode 100644 irc/notifyrules/notifyrules_test.go
+ create mode 100644 irc/notifyrules/testdata/README.md
+ create mode 100644 irc/notifyrules/testdata/cases.json
+
+diff --git a/irc/notifyrules/notifyrules.go b/irc/notifyrules/notifyrules.go
+new file mode 100644
+index 00000000..6fb0b1e4
+--- /dev/null
++++ b/irc/notifyrules/notifyrules.go
+@@ -0,0 +1,186 @@
++// Copyright (c) 2026 Luiz Ribeiro <luizribeiro@gmail.com>
++// released under the MIT license
++
++// Package notifyrules reads a user's notification rules, as stored by
++// clients in the `weblounge.org/notify` metadata key, and decides whether
++// a line should notify that user.
++//
++// The value is `1` followed by space-separated `name=item,item` fields:
++// `l` is the network level (`a`, `m` or `n`), `a`, `m` and `n` list the
++// conversations on Every message, Mentions only and Nothing, and `q` lists
++// muted conversations. Conversation names are casefolded. Decoding is
++// tolerant: unknown fields and level letters are ignored, a name in
++// several level fields takes the last one, and a value whose version
++// isn't `1` reads as no rules at all.
++package notifyrules
++
++import (
++	"fmt"
++	"strings"
++)
++
++const (
++	// MetadataKey is the user metadata key clients store the rules under.
++	MetadataKey = "weblounge.org/notify"
++	// Version is the format version of the key this package reads.
++	Version = "1"
++)
++
++type Level uint8
++
++const (
++	// LevelUnset defers to the next less specific level.
++	LevelUnset Level = iota
++	LevelEvery
++	LevelMentions
++	LevelNothing
++)
++
++var levelLetters = map[string]Level{
++	"a": LevelEvery,
++	"m": LevelMentions,
++	"n": LevelNothing,
++}
++
++var levelNames = map[string]Level{
++	"every":    LevelEvery,
++	"mentions": LevelMentions,
++	"nothing":  LevelNothing,
++}
++
++// ParseLevelName parses a level as written in the config file.
++func ParseLevelName(name string) (Level, error) {
++	if level, ok := levelNames[name]; ok {
++		return level, nil
++	}
++	return LevelUnset, fmt.Errorf("invalid notification level %#v (expected every, mentions or nothing)", name)
++}
++
++// Letter is the level's letter in the key and in ISUPPORT.
++func (level Level) Letter() string {
++	switch level {
++	case LevelEvery:
++		return "a"
++	case LevelMentions:
++		return "m"
++	case LevelNothing:
++		return "n"
++	}
++	return ""
++}
++
++func (level Level) or(fallback Level) Level {
++	if level == LevelUnset {
++		return fallback
++	}
++	return level
++}
++
++type ConversationRule struct {
++	Level Level
++	Muted bool
++}
++
++type Rules struct {
++	Level         Level
++	Conversations map[string]ConversationRule
++}
++
++// Parse decodes a key value; an empty or unreadable value yields no rules,
++// so every decision falls back to the server's default level.
++func Parse(value string) Rules {
++	fields := strings.Split(value, " ")
++	if fields[0] != Version {
++		return Rules{}
++	}
++	var rules Rules
++	for _, field := range fields[1:] {
++		name, items, _ := strings.Cut(field, "=")
++		switch name {
++		case "l":
++			if level, ok := levelLetters[items]; ok {
++				rules.Level = level
++			}
++		case "a", "m", "n":
++			level := levelLetters[name]
++			rules.updateEach(items, func(rule *ConversationRule) { rule.Level = level })
++		case "q":
++			rules.updateEach(items, func(rule *ConversationRule) { rule.Muted = true })
++		}
++	}
++	return rules
++}
++
++func (rules *Rules) updateEach(items string, update func(*ConversationRule)) {
++	for _, name := range strings.Split(items, ",") {
++		if name == "" {
++			continue
++		}
++		if rules.Conversations == nil {
++			rules.Conversations = make(map[string]ConversationRule)
++		}
++		rule := rules.Conversations[name]
++		update(&rule)
++		rules.Conversations[name] = rule
++	}
++}
++
++type Conversation struct {
++	// Name is the casefolded channel name, or the casefolded nickname of
++	// the other side of a direct message.
++	Name     string
++	IsDirect bool
++}
++
++func Channel(casefoldedName string) Conversation {
++	return Conversation{Name: casefoldedName}
++}
++
++func DirectMessage(casefoldedNick string) Conversation {
++	return Conversation{Name: casefoldedNick, IsDirect: true}
++}
++
++// LineFacts describes a PRIVMSG, NOTICE or ACTION from the recipient's
++// point of view.
++type LineFacts struct {
++	Own          bool
++	MentionsSelf bool
++}
++
++type Outcome uint8
++
++const (
++	Silent Outcome = iota
++	Chatter
++	Mention
++	Direct
++)
++
++// Decide decides whether, and as what, a line notifies the user whose
++// rules these are. Anything but Silent notifies.
++func Decide(rules Rules, defaultLevel Level, conversation Conversation, line LineFacts) Outcome {
++	if line.Own {
++		return Silent
++	}
++	rule := rules.Conversations[conversation.Name]
++	networkLevel := rules.Level.or(defaultLevel)
++	if conversation.IsDirect {
++		// a direct message has no level of its own, only mute
++		if rule.Muted || networkLevel == LevelNothing {
++			return Silent
++		}
++		return Direct
++	}
++	level := rule.Level.or(networkLevel)
++	if line.MentionsSelf {
++		// mute silences chatter, never a mention
++		if level == LevelNothing {
++			return Silent
++		}
++		return Mention
++	}
++	if !rule.Muted && level == LevelEvery {
++		return Chatter
++	}
++	return Silent
++}
+diff --git a/irc/notifyrules/notifyrules_test.go b/irc/notifyrules/notifyrules_test.go
+new file mode 100644
+index 00000000..ed55b721
+--- /dev/null
++++ b/irc/notifyrules/notifyrules_test.go
+@@ -0,0 +1,198 @@
++// Copyright (c) 2026 Luiz Ribeiro <luizribeiro@gmail.com>
++// released under the MIT license
++
++package notifyrules
++
++import (
++	"encoding/json"
++	"maps"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/ergochat/ergo/irc/webpush"
++)
++
++type fixture struct {
++	Version int           `json:"version"`
++	Cases   []fixtureCase `json:"cases"`
++}
++
++type fixtureCase struct {
++	Kind         string           `json:"kind"`
++	Name         string           `json:"name"`
++	Value        string           `json:"value"`
++	Rules        *fixtureRules    `json:"rules"`
++	Default      string           `json:"default"`
++	Conversation fixtureConv      `json:"conversation"`
++	Line         fixtureLineFacts `json:"line"`
++	Text         string           `json:"text"`
++	Me           string           `json:"me"`
++	Expected     json.RawMessage  `json:"expected"`
++}
++
++type fixtureRules struct {
++	Level         *string                        `json:"level"`
++	Conversations map[string]fixtureConversation `json:"conversations"`
++}
++
++type fixtureConversation struct {
++	Level *string `json:"level"`
++	Muted bool    `json:"muted"`
++}
++
++type fixtureConv struct {
++	Type string `json:"type"`
++	Name string `json:"name"`
++}
++
++type fixtureLineFacts struct {
++	Own          bool `json:"own"`
++	MentionsSelf bool `json:"mentions_self"`
++}
++
++var outcomeNames = map[string]Outcome{
++	"silent":  Silent,
++	"chatter": Chatter,
++	"mention": Mention,
++	"direct":  Direct,
++}
++
++func loadFixture(t *testing.T) fixture {
++	data, err := os.ReadFile("testdata/cases.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var f fixture
++	if err := json.Unmarshal(data, &f); err != nil {
++		t.Fatal(err)
++	}
++	if f.Version != 1 {
++		t.Fatalf("unsupported fixture version %d", f.Version)
++	}
++	return f
++}
++
++func fixtureLevel(t *testing.T, name *string) Level {
++	if name == nil {
++		return LevelUnset
++	}
++	level, err := ParseLevelName(*name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return level
++}
++
++func (fr fixtureRules) toRules(t *testing.T) Rules {
++	rules := Rules{Level: fixtureLevel(t, fr.Level)}
++	for name, conversation := range fr.Conversations {
++		if rules.Conversations == nil {
++			rules.Conversations = make(map[string]ConversationRule)
++		}
++		rules.Conversations[name] = ConversationRule{
++			Level: fixtureLevel(t, conversation.Level),
++			Muted: conversation.Muted,
++		}
++	}
++	return rules
++}
++
++func (fc fixtureConv) toConversation(t *testing.T) Conversation {
++	switch fc.Type {
++	case "channel":
++		return Channel(fc.Name)
++	case "direct":
++		return DirectMessage(fc.Name)
++	}
++	t.Fatalf("unknown conversation type %#v", fc.Type)
++	return Conversation{}
++}
++
++// equalRules treats a nil and an empty conversation map alike
++func equalRules(a, b Rules) bool {
++	return a.Level == b.Level && maps.Equal(a.Conversations, b.Conversations)
++}
++
++// rules are the case's rules, given as such or as a key value to decode
++func (c fixtureCase) rules(t *testing.T) Rules {
++	if c.Rules == nil {
++		return Parse(c.Value)
++	}
++	return c.Rules.toRules(t)
++}
++
++func decodeExpected[T any](t *testing.T, raw json.RawMessage) (expected T) {
++	if err := json.Unmarshal(raw, &expected); err != nil {
++		t.Fatal(err)
++	}
++	return
++}
++
++func TestFixture(t *testing.T) {
++	seen := make(map[string]bool)
++	kinds := make(map[string]int)
++	for _, c := range loadFixture(t).Cases {
++		if seen[c.Name] {
++			t.Errorf("duplicate case name %#v", c.Name)
++		}
++		seen[c.Name] = true
++		kinds[c.Kind]++
++
++		t.Run(c.Name, func(t *testing.T) {
++			switch c.Kind {
++			case "decode":
++				expected := decodeExpected[fixtureRules](t, c.Expected).toRules(t)
++				if got := Parse(c.Value); !equalRules(got, expected) {
++					t.Errorf("Parse(%#v) = %#v, expected %#v", c.Value, got, expected)
++				}
++			case "encode":
++				t.Skip("Ergo never writes the key")
++			case "decide":
++				expected, ok := outcomeNames[decodeExpected[string](t, c.Expected)]
++				if !ok {
++					t.Fatalf("unknown outcome %s", c.Expected)
++				}
++				defaultLevel := fixtureLevel(t, &c.Default)
++				line := LineFacts{Own: c.Line.Own, MentionsSelf: c.Line.MentionsSelf}
++				if got := Decide(c.rules(t), defaultLevel, c.Conversation.toConversation(t), line); got != expected {
++					t.Errorf("Decide = %d, expected %d", got, expected)
++				}
++			case "mentions":
++				expected := decodeExpected[bool](t, c.Expected)
++				if got := webpush.IsHighlight(strings.ToLower(c.Text), c.Me); got != expected {
++					t.Errorf("IsHighlight(%#v, %#v) = %t, expected %t", c.Text, c.Me, got, expected)
++				}
++			default:
++				t.Fatalf("unknown case kind %#v", c.Kind)
++			}
++		})
++	}
++	for _, kind := range []string{"decode", "encode", "decide", "mentions"} {
++		if kinds[kind] == 0 {
++			t.Errorf("the fixture has no %s cases", kind)
++		}
++	}
++}
++
++func TestParseLevelName(t *testing.T) {
++	for name, level := range levelNames {
++		if got, err := ParseLevelName(name); err != nil || got != level {
++			t.Errorf("ParseLevelName(%#v) = %d, %v", name, got, err)
++		}
++	}
++	for _, name := range []string{"", "a", "Every", "all", "none"} {
++		if _, err := ParseLevelName(name); err == nil {
++			t.Errorf("ParseLevelName(%#v) should fail", name)
++		}
++	}
++}
++
++func TestLetter(t *testing.T) {
++	expected := map[Level]string{LevelEvery: "a", LevelMentions: "m", LevelNothing: "n", LevelUnset: ""}
++	for level, letter := range expected {
++		if got := level.Letter(); got != letter {
++			t.Errorf("%d.Letter() = %#v, expected %#v", level, got, letter)
++		}
++	}
++}
+diff --git a/irc/notifyrules/testdata/README.md b/irc/notifyrules/testdata/README.md
+new file mode 100644
+index 00000000..54a9034d
+--- /dev/null
++++ b/irc/notifyrules/testdata/README.md
+@@ -0,0 +1,52 @@
++# Notification rules test cases
++
++`cases.json` holds language-neutral test cases for the `weblounge.org/notify`
++metadata key. Ergo's `irc/notifyrules` runs the `decode`, `decide` and
++`mentions` cases and skips `encode` (Ergo never writes the key); clients
++that write the key run all four. Copy the file verbatim rather than editing a
++copy, so every implementation runs the same cases.
++
++## Top level
++
++| Field | Meaning |
++|---|---|
++| `version` | Schema version of this file, currently `1`. A reader should accept only versions it knows and fail on any other. |
++| `description` | What the file is, for people. |
++| `value_budget_bytes` | Maximum size of an encoded value, in bytes (330); `encode` cases are checked against it. |
++| `cases` | The cases, in any order. |
++
++Every case has `kind`, a unique `name` and a `description`. All names are
++used as given: the codec never casefolds, its callers do.
++
++## Shared shapes
++
++- **level**: `"every"`, `"mentions"`, `"nothing"`, or `null` for unset (fall
++  back to the next less specific level).
++- **rules**: `{"level": <level>, "conversations": {<name>: {"level": <level>, "muted": <bool>}}}`.
++  `level` is the network level. A conversation appears only when it differs
++  from the default, so a merely muted one has `"level": null` and
++  `"muted": true`, and no entry has both `null` and `false`.
++
++## Kinds
++
++| `kind` | Inputs | `expected` |
++|---|---|---|
++| `decode` | `value`: the key's value (`""` when absent) | the decoded rules |
++| `encode` | `rules`; optional `previous`, the stored value being rewritten | see below |
++| `decide` | `rules`, or `value`, a key value to decode into them; `default`, the server's default level (never `null`); `conversation`, `{"type": "channel" \| "direct", "name": <name>}`; `line`, `{"own": <bool>, "mentions_self": <bool>}` | `"silent"`, `"chatter"`, `"mention"` or `"direct"` |
++| `mentions` | `text`, the line as sent; `me`, the casefolded nick or account | whether the text mentions `me` |
++
++An `encode` writes the known fields from `rules` and then the unknown fields
++of `previous`, verbatim and in their order. Its `expected` is one of:
++
++- `{"action": "set", "value": <string>}`: write this value.
++- `{"action": "delete"}`: remove the key (default rules, no unknown fields).
++- `{"action": "refuse", "reason": "budget"}`: the value would pass
++  `value_budget_bytes`; send nothing.
++- `{"action": "refuse", "reason": "newer_format"}`: `previous` isn't
++  version `1`, so it can't be rewritten safely; send nothing.
++
++The `mentions` harness lowercases `text` before matching, as Ergo does
++before it looks for a name, so other implementations must lowercase it
++the same way: character by character, with Unicode's simple case mapping
++(the cases avoid characters such as `İ`, whose full mapping differs).
+diff --git a/irc/notifyrules/testdata/cases.json b/irc/notifyrules/testdata/cases.json
+new file mode 100644
+index 00000000..2dc6508f
+--- /dev/null
++++ b/irc/notifyrules/testdata/cases.json
+@@ -0,0 +1,103 @@
++{
++  "version": 1,
++  "description": "Shared test cases for the weblounge.org/notify metadata key: decoding, canonical encoding, decide and mention matching. See README.md beside this file.",
++  "value_budget_bytes": 330,
++  "cases": [
++    {"kind": "decode", "name": "decode-empty", "description": "An absent or empty key is no rules: everything follows the server default.", "value": "", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-version-only", "description": "The version alone is no rules.", "value": "1", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-example", "description": "The design's example value.", "value": "1 l=a m=#ops q=#random,bender", "expected": {"level": "every", "conversations": {"#ops": {"level": "mentions", "muted": false}, "#random": {"level": null, "muted": true}, "bender": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-all-fields", "description": "Every known field, canonical order.", "value": "1 l=n a=#ops m=#dev n=#random q=#dev,bender", "expected": {"level": "nothing", "conversations": {"#ops": {"level": "every", "muted": false}, "#dev": {"level": "mentions", "muted": true}, "#random": {"level": "nothing", "muted": false}, "bender": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-unknown-fields", "description": "Unknown fields, and tokens without '=', are ignored: same rules as decode-example.", "value": "1 l=a x=foo,bar m=#ops zz q=#random,bender kw=", "expected": {"level": "every", "conversations": {"#ops": {"level": "mentions", "muted": false}, "#random": {"level": null, "muted": true}, "bender": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-unknown-network-letter", "description": "An unknown level letter for l is ignored.", "value": "1 l=z m=#ops", "expected": {"level": null, "conversations": {"#ops": {"level": "mentions", "muted": false}}}},
++    {"kind": "decode", "name": "decode-unknown-letter-keeps-earlier", "description": "An unknown letter doesn't reset an earlier l.", "value": "1 l=n l=z", "expected": {"level": "nothing", "conversations": {}}},
++    {"kind": "decode", "name": "decode-repeated-network-level", "description": "The last l wins.", "value": "1 l=a l=n", "expected": {"level": "nothing", "conversations": {}}},
++    {"kind": "decode", "name": "decode-duplicate-last-wins", "description": "A name in several level fields takes the last one in string order.", "value": "1 a=#ops n=#ops", "expected": {"level": null, "conversations": {"#ops": {"level": "nothing", "muted": false}}}},
++    {"kind": "decode", "name": "decode-duplicate-last-wins-out-of-order", "description": "Last in string order, even when fields are out of canonical order.", "value": "1 n=#ops m=#dev a=#ops,#dev", "expected": {"level": null, "conversations": {"#ops": {"level": "every", "muted": false}, "#dev": {"level": "every", "muted": false}}}},
++    {"kind": "decode", "name": "decode-unknown-version", "description": "A version other than 1 reads as no rules.", "value": "2 l=n q=#ops", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-version-not-first", "description": "The version must be the first token.", "value": "l=n 1 q=#ops", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-level-and-mute", "description": "One name can carry a level and a mute.", "value": "1 m=#ops q=#ops", "expected": {"level": null, "conversations": {"#ops": {"level": "mentions", "muted": true}}}},
++    {"kind": "decode", "name": "decode-empty-items", "description": "Empty items and empty fields are ignored.", "value": "1 a= q=#x,,#y,", "expected": {"level": null, "conversations": {"#x": {"level": null, "muted": true}, "#y": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-extra-spaces", "description": "Empty tokens between spaces are ignored.", "value": "1  l=m  q=#x ", "expected": {"level": "mentions", "conversations": {"#x": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-repeated-mute-fields", "description": "Several q fields add up.", "value": "1 q=#a q=#b", "expected": {"level": null, "conversations": {"#a": {"level": null, "muted": true}, "#b": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-rewritten-unknown-fields", "description": "encode-keeps-unknown-fields' output decodes as if the unknown fields weren't there.", "value": "1 l=m q=#ops x=foo,bar kw= zz", "expected": {"level": "mentions", "conversations": {"#ops": {"level": null, "muted": true}}}},
++    {"kind": "decode", "name": "decode-version-with-suffix", "description": "The version token must be exactly 1.", "value": "1x l=n", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-version-ten", "description": "10 is not version 1.", "value": "10 l=n", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-leading-space", "description": "A leading space leaves an empty first token, which isn't the version.", "value": " 1 l=n", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-field-names-case-sensitive", "description": "Field names are case-sensitive: L and Q are unknown fields.", "value": "1 L=n Q=#ops", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-empty-network-level", "description": "l with no letter is ignored.", "value": "1 l=", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-network-level-list", "description": "l takes one letter, not a list; a list is ignored.", "value": "1 l=a,n", "expected": {"level": null, "conversations": {}}},
++    {"kind": "decode", "name": "decode-duplicate-item", "description": "A name repeated within one field is one rule.", "value": "1 a=#ops,#ops", "expected": {"level": null, "conversations": {"#ops": {"level": "every", "muted": false}}}},
++    {"kind": "decode", "name": "decode-names-as-stored", "description": "Names are kept as stored, with no folding: #Ops stays #Ops. Writers and callers casefold.", "value": "1 q=#Ops", "expected": {"level": null, "conversations": {"#Ops": {"level": null, "muted": true}}}},
++    {"kind": "encode", "name": "encode-defaults-delete", "description": "All-default rules with no unknown fields delete the key.", "rules": {"level": null, "conversations": {}}, "expected": {"action": "delete"}},
++    {"kind": "encode", "name": "encode-empty-rule-dropped", "description": "A conversation rule equal to the default is never stored.", "rules": {"level": null, "conversations": {"#ops": {"level": null, "muted": false}}}, "expected": {"action": "delete"}},
++    {"kind": "encode", "name": "encode-level-only", "description": "l is written once a level is chosen, even when it equals the server default.", "rules": {"level": "every", "conversations": {}}, "expected": {"action": "set", "value": "1 l=a"}},
++    {"kind": "encode", "name": "encode-canonical-order", "description": "Fields in the order l a m n q.", "rules": {"level": "mentions", "conversations": {"bender": {"level": null, "muted": true}, "#zz": {"level": "nothing", "muted": false}, "#b": {"level": "mentions", "muted": false}, "#ops": {"level": "every", "muted": false}, "#random": {"level": null, "muted": true}}}, "expected": {"action": "set", "value": "1 l=m a=#ops m=#b n=#zz q=#random,bender"}},
++    {"kind": "encode", "name": "encode-bytewise-sort", "description": "Items are sorted by bytes, not by locale: '-' (2d) < '_' (5f) < 'b' (62) < 'z' (7a) < UTF-8 'é' (c3 a9).", "rules": {"level": null, "conversations": {"#é": {"level": null, "muted": true}, "#ab": {"level": null, "muted": true}, "#a_b": {"level": null, "muted": true}, "#z": {"level": null, "muted": true}, "#a-b": {"level": null, "muted": true}}}, "expected": {"action": "set", "value": "1 q=#a-b,#a_b,#ab,#z,#é"}},
++    {"kind": "encode", "name": "encode-level-and-mute", "description": "A muted conversation with a level appears in its level field and in q.", "rules": {"level": null, "conversations": {"#ops": {"level": "every", "muted": true}}}, "expected": {"action": "set", "value": "1 a=#ops q=#ops"}},
++    {"kind": "encode", "name": "encode-keeps-unknown-fields", "description": "A rewrite keeps the previous value's unknown fields verbatim, in their order, after the known ones; known fields come from the new rules.", "rules": {"level": "mentions", "conversations": {"#ops": {"level": null, "muted": true}}}, "previous": "1 l=a x=foo,bar a=#old kw= zz q=#gone", "expected": {"action": "set", "value": "1 l=m q=#ops x=foo,bar kw= zz"}},
++    {"kind": "encode", "name": "encode-unknown-fields-keep-key", "description": "Default rules with unknown fields keep the key for those fields.", "rules": {"level": null, "conversations": {}}, "previous": "1 l=a x=foo,bar", "expected": {"action": "set", "value": "1 x=foo,bar"}},
++    {"kind": "encode", "name": "encode-previous-duplicates", "description": "Rewriting a value with a name in several level fields writes it once.", "rules": {"level": null, "conversations": {"#ops": {"level": "nothing", "muted": false}}}, "previous": "1 a=#ops n=#ops", "expected": {"action": "set", "value": "1 n=#ops"}},
++    {"kind": "encode", "name": "encode-previous-newer-version", "description": "A stored value of another version is never overwritten.", "rules": {"level": "every", "conversations": {}}, "previous": "2 l=n", "expected": {"action": "refuse", "reason": "newer_format"}},
++    {"kind": "encode", "name": "encode-budget-fits", "description": "A value of exactly 330 bytes fits.", "rules": {"level": null, "conversations": {"#room-000": {"level": null, "muted": true}, "#room-001": {"level": null, "muted": true}, "#room-002": {"level": null, "muted": true}, "#room-003": {"level": null, "muted": true}, "#room-004": {"level": null, "muted": true}, "#room-005": {"level": null, "muted": true}, "#room-006": {"level": null, "muted": true}, "#room-007": {"level": null, "muted": true}, "#room-008": {"level": null, "muted": true}, "#room-009": {"level": null, "muted": true}, "#room-010": {"level": null, "muted": true}, "#room-011": {"level": null, "muted": true}, "#room-012": {"level": null, "muted": true}, "#room-013": {"level": null, "muted": true}, "#room-014": {"level": null, "muted": true}, "#room-015": {"level": null, "muted": true}, "#room-016": {"level": null, "muted": true}, "#room-017": {"level": null, "muted": true}, "#room-018": {"level": null, "muted": true}, "#room-019": {"level": null, "muted": true}, "#room-020": {"level": null, "muted": true}, "#room-021": {"level": null, "muted": true}, "#room-022": {"level": null, "muted": true}, "#room-023": {"level": null, "muted": true}, "#room-024": {"level": null, "muted": true}, "#room-025": {"level": null, "muted": true}, "#room-026": {"level": null, "muted": true}, "#room-027": {"level": null, "muted": true}, "#room-028": {"level": null, "muted": true}, "#room-029": {"level": null, "muted": true}, "#room-030": {"level": null, "muted": true}, "#room-031": {"level": null, "muted": true}, "#zzzzz": {"level": null, "muted": true}}}, "expected": {"action": "set", "value": "1 q=#room-000,#room-001,#room-002,#room-003,#room-004,#room-005,#room-006,#room-007,#room-008,#room-009,#room-010,#room-011,#room-012,#room-013,#room-014,#room-015,#room-016,#room-017,#room-018,#room-019,#room-020,#room-021,#room-022,#room-023,#room-024,#room-025,#room-026,#room-027,#room-028,#room-029,#room-030,#room-031,#zzzzz"}},
++    {"kind": "encode", "name": "encode-budget-overflow", "description": "A value of 331 bytes is refused; the key is left as it was.", "rules": {"level": null, "conversations": {"#room-000": {"level": null, "muted": true}, "#room-001": {"level": null, "muted": true}, "#room-002": {"level": null, "muted": true}, "#room-003": {"level": null, "muted": true}, "#room-004": {"level": null, "muted": true}, "#room-005": {"level": null, "muted": true}, "#room-006": {"level": null, "muted": true}, "#room-007": {"level": null, "muted": true}, "#room-008": {"level": null, "muted": true}, "#room-009": {"level": null, "muted": true}, "#room-010": {"level": null, "muted": true}, "#room-011": {"level": null, "muted": true}, "#room-012": {"level": null, "muted": true}, "#room-013": {"level": null, "muted": true}, "#room-014": {"level": null, "muted": true}, "#room-015": {"level": null, "muted": true}, "#room-016": {"level": null, "muted": true}, "#room-017": {"level": null, "muted": true}, "#room-018": {"level": null, "muted": true}, "#room-019": {"level": null, "muted": true}, "#room-020": {"level": null, "muted": true}, "#room-021": {"level": null, "muted": true}, "#room-022": {"level": null, "muted": true}, "#room-023": {"level": null, "muted": true}, "#room-024": {"level": null, "muted": true}, "#room-025": {"level": null, "muted": true}, "#room-026": {"level": null, "muted": true}, "#room-027": {"level": null, "muted": true}, "#room-028": {"level": null, "muted": true}, "#room-029": {"level": null, "muted": true}, "#room-030": {"level": null, "muted": true}, "#room-031": {"level": null, "muted": true}, "#zzzzzz": {"level": null, "muted": true}}}, "expected": {"action": "refuse", "reason": "budget"}},
++    {"kind": "encode", "name": "encode-budget-counts-unknown-fields", "description": "Kept unknown fields count against the budget.", "rules": {"level": null, "conversations": {"#room-000": {"level": null, "muted": true}, "#room-001": {"level": null, "muted": true}, "#room-002": {"level": null, "muted": true}, "#room-003": {"level": null, "muted": true}, "#room-004": {"level": null, "muted": true}, "#room-005": {"level": null, "muted": true}, "#room-006": {"level": null, "muted": true}, "#room-007": {"level": null, "muted": true}, "#room-008": {"level": null, "muted": true}, "#room-009": {"level": null, "muted": true}, "#room-010": {"level": null, "muted": true}, "#room-011": {"level": null, "muted": true}, "#room-012": {"level": null, "muted": true}, "#room-013": {"level": null, "muted": true}, "#room-014": {"level": null, "muted": true}, "#room-015": {"level": null, "muted": true}, "#room-016": {"level": null, "muted": true}, "#room-017": {"level": null, "muted": true}, "#room-018": {"level": null, "muted": true}, "#room-019": {"level": null, "muted": true}, "#room-020": {"level": null, "muted": true}, "#room-021": {"level": null, "muted": true}, "#room-022": {"level": null, "muted": true}, "#room-023": {"level": null, "muted": true}, "#room-024": {"level": null, "muted": true}, "#room-025": {"level": null, "muted": true}, "#room-026": {"level": null, "muted": true}, "#room-027": {"level": null, "muted": true}, "#room-028": {"level": null, "muted": true}, "#room-029": {"level": null, "muted": true}, "#room-030": {"level": null, "muted": true}, "#room-031": {"level": null, "muted": true}}}, "previous": "1 x=yyyyyyyyyyyyyyyyyyyy", "expected": {"action": "refuse", "reason": "budget"}},
++    {"kind": "encode", "name": "encode-budget-unknown-fields-fit", "description": "Known and kept unknown fields together at exactly 330 bytes fit.", "rules": {"level": null, "conversations": {"#room-000": {"level": null, "muted": true}, "#room-001": {"level": null, "muted": true}, "#room-002": {"level": null, "muted": true}, "#room-003": {"level": null, "muted": true}, "#room-004": {"level": null, "muted": true}, "#room-005": {"level": null, "muted": true}, "#room-006": {"level": null, "muted": true}, "#room-007": {"level": null, "muted": true}, "#room-008": {"level": null, "muted": true}, "#room-009": {"level": null, "muted": true}, "#room-010": {"level": null, "muted": true}, "#room-011": {"level": null, "muted": true}, "#room-012": {"level": null, "muted": true}, "#room-013": {"level": null, "muted": true}, "#room-014": {"level": null, "muted": true}, "#room-015": {"level": null, "muted": true}, "#room-016": {"level": null, "muted": true}, "#room-017": {"level": null, "muted": true}, "#room-018": {"level": null, "muted": true}, "#room-019": {"level": null, "muted": true}, "#room-020": {"level": null, "muted": true}, "#room-021": {"level": null, "muted": true}, "#room-022": {"level": null, "muted": true}, "#room-023": {"level": null, "muted": true}, "#room-024": {"level": null, "muted": true}, "#room-025": {"level": null, "muted": true}, "#room-026": {"level": null, "muted": true}, "#room-027": {"level": null, "muted": true}, "#room-028": {"level": null, "muted": true}, "#room-029": {"level": null, "muted": true}, "#room-030": {"level": null, "muted": true}, "#room-031": {"level": null, "muted": true}}}, "previous": "1 x=yyyy", "expected": {"action": "set", "value": "1 q=#room-000,#room-001,#room-002,#room-003,#room-004,#room-005,#room-006,#room-007,#room-008,#room-009,#room-010,#room-011,#room-012,#room-013,#room-014,#room-015,#room-016,#room-017,#room-018,#room-019,#room-020,#room-021,#room-022,#room-023,#room-024,#room-025,#room-026,#room-027,#room-028,#room-029,#room-030,#room-031 x=yyyy"}},
++    {"kind": "encode", "name": "encode-budget-unknown-fields-overflow", "description": "Known and kept unknown fields together at 331 bytes are refused.", "rules": {"level": null, "conversations": {"#room-000": {"level": null, "muted": true}, "#room-001": {"level": null, "muted": true}, "#room-002": {"level": null, "muted": true}, "#room-003": {"level": null, "muted": true}, "#room-004": {"level": null, "muted": true}, "#room-005": {"level": null, "muted": true}, "#room-006": {"level": null, "muted": true}, "#room-007": {"level": null, "muted": true}, "#room-008": {"level": null, "muted": true}, "#room-009": {"level": null, "muted": true}, "#room-010": {"level": null, "muted": true}, "#room-011": {"level": null, "muted": true}, "#room-012": {"level": null, "muted": true}, "#room-013": {"level": null, "muted": true}, "#room-014": {"level": null, "muted": true}, "#room-015": {"level": null, "muted": true}, "#room-016": {"level": null, "muted": true}, "#room-017": {"level": null, "muted": true}, "#room-018": {"level": null, "muted": true}, "#room-019": {"level": null, "muted": true}, "#room-020": {"level": null, "muted": true}, "#room-021": {"level": null, "muted": true}, "#room-022": {"level": null, "muted": true}, "#room-023": {"level": null, "muted": true}, "#room-024": {"level": null, "muted": true}, "#room-025": {"level": null, "muted": true}, "#room-026": {"level": null, "muted": true}, "#room-027": {"level": null, "muted": true}, "#room-028": {"level": null, "muted": true}, "#room-029": {"level": null, "muted": true}, "#room-030": {"level": null, "muted": true}, "#room-031": {"level": null, "muted": true}}}, "previous": "1 x=yyyyy", "expected": {"action": "refuse", "reason": "budget"}},
++    {"kind": "decide", "name": "decide-own-channel", "description": "Your own line never notifies, even mentioning yourself.", "rules": {"level": null, "conversations": {}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": true, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-own-direct", "description": "Your own line in a DM never notifies.", "rules": {"level": null, "conversations": {}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": true, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-default-every-chatter", "description": "No rules on a server defaulting to every: chatter notifies.", "rules": {"level": null, "conversations": {}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": false}, "expected": "chatter"},
++    {"kind": "decide", "name": "decide-default-every-mention", "description": "No rules, default every: a mention is a mention.", "rules": {"level": null, "conversations": {}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-default-mentions-chatter", "description": "No rules, default mentions: chatter is silent.", "rules": {"level": null, "conversations": {}}, "default": "mentions", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-default-mentions-mention", "description": "No rules, default mentions: a mention notifies.", "rules": {"level": null, "conversations": {}}, "default": "mentions", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-default-nothing-mention", "description": "No rules, default nothing: even a mention is silent.", "rules": {"level": null, "conversations": {}}, "default": "nothing", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-network-level-beats-default", "description": "The account's level overrides the server default.", "rules": {"level": "mentions", "conversations": {}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-muted-chatter", "description": "A muted channel's chatter is silent.", "rules": {"level": null, "conversations": {"#random": {"level": null, "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#random"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-muted-mention", "description": "A mention in a muted channel still notifies.", "rules": {"level": null, "conversations": {"#random": {"level": null, "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#random"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-muted-every-override", "description": "Mute beats the channel's own Every for chatter.", "rules": {"level": null, "conversations": {"#random": {"level": "every", "muted": true}}}, "default": "mentions", "conversation": {"type": "channel", "name": "#random"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-muted-nothing-mention", "description": "A muted channel on Nothing notifies nothing, mentions included.", "rules": {"level": null, "conversations": {"#random": {"level": "nothing", "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#random"}, "line": {"own": false, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-override-above-network", "description": "A channel on Every under a network on Mentions: chatter notifies.", "rules": {"level": "mentions", "conversations": {"#ops": {"level": "every", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": false}, "expected": "chatter"},
++    {"kind": "decide", "name": "decide-override-below-network-chatter", "description": "A channel on Mentions under a network on Every: chatter is silent.", "rules": {"level": "every", "conversations": {"#dev": {"level": "mentions", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-override-below-network-mention", "description": "A channel on Mentions under Every: a mention notifies.", "rules": {"level": "every", "conversations": {"#dev": {"level": "mentions", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-override-nothing-mention", "description": "A channel on Nothing silences mentions there.", "rules": {"level": "every", "conversations": {"#random": {"level": "nothing", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#random"}, "line": {"own": false, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-nothing-with-every-channel-chatter", "description": "Network on Nothing with #ops on Every: #ops chatter notifies.", "rules": {"level": "nothing", "conversations": {"#ops": {"level": "every", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": false}, "expected": "chatter"},
++    {"kind": "decide", "name": "decide-nothing-with-every-channel-other", "description": "Network on Nothing with #ops on Every: other channels' chatter is silent.", "rules": {"level": "nothing", "conversations": {"#ops": {"level": "every", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-nothing-with-every-channel-other-mention", "description": "Network on Nothing: a mention elsewhere is silent.", "rules": {"level": "nothing", "conversations": {"#ops": {"level": "every", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-direct-default", "description": "A DM notifies under the default.", "rules": {"level": null, "conversations": {}}, "default": "mentions", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "direct"},
++    {"kind": "decide", "name": "decide-direct-under-mentions", "description": "A DM notifies under Mentions.", "rules": {"level": "mentions", "conversations": {}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "direct"},
++    {"kind": "decide", "name": "decide-direct-under-nothing", "description": "Network on Nothing: a DM is silent.", "rules": {"level": "nothing", "conversations": {}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-direct-default-nothing", "description": "Server default Nothing and no rules: a DM is silent.", "rules": {"level": null, "conversations": {}}, "default": "nothing", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-direct-muted", "description": "A muted DM is silent.", "rules": {"level": "every", "conversations": {"bender": {"level": null, "muted": true}}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-direct-muted-mention", "description": "A muted DM is silent even when it names you.", "rules": {"level": null, "conversations": {"bender": {"level": null, "muted": true}}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-direct-override-every-ignored", "description": "A DM's stored level is ignored: Every doesn't lift Nothing.", "rules": {"level": "nothing", "conversations": {"bender": {"level": "every", "muted": false}}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-direct-override-nothing-ignored", "description": "A DM's stored level is ignored: Nothing doesn't silence it.", "rules": {"level": "every", "conversations": {"bender": {"level": "nothing", "muted": false}}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "direct"},
++    {"kind": "decide", "name": "decide-direct-mentioning", "description": "A DM that names you is still a DM.", "rules": {"level": null, "conversations": {}}, "default": "every", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": true}, "expected": "direct"},
++    {"kind": "decide", "name": "decide-direct-network-every-over-default-nothing", "description": "The account's Every lifts a server default of Nothing for DMs.", "rules": {"level": "every", "conversations": {}}, "default": "nothing", "conversation": {"type": "direct", "name": "bender"}, "line": {"own": false, "mentions_self": false}, "expected": "direct"},
++    {"kind": "decide", "name": "decide-every-channel-under-nothing-mention", "description": "A channel on Every under Nothing: a mention there notifies.", "rules": {"level": "nothing", "conversations": {"#ops": {"level": "every", "muted": false}}}, "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-muted-mentions-channel-chatter", "description": "A muted channel on Mentions: chatter is silent.", "rules": {"level": null, "conversations": {"#dev": {"level": "mentions", "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-muted-mentions-channel-mention", "description": "A muted channel on Mentions: a mention notifies.", "rules": {"level": null, "conversations": {"#dev": {"level": "mentions", "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-muted-under-network-nothing-mention", "description": "A muted channel under a network on Nothing: a mention is silent.", "rules": {"level": "nothing", "conversations": {"#random": {"level": null, "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#random"}, "line": {"own": false, "mentions_self": true}, "expected": "silent"},
++    {"kind": "decide", "name": "decide-names-not-folded", "description": "Names match byte for byte: a rule for #ops doesn't apply to #Ops, so callers casefold.", "rules": {"level": null, "conversations": {"#ops": {"level": null, "muted": true}}}, "default": "every", "conversation": {"type": "channel", "name": "#Ops"}, "line": {"own": false, "mentions_self": false}, "expected": "chatter"},
++    {"kind": "decide", "name": "decide-from-value-unknown-fields-mention", "description": "Rules decoded from a value with unknown fields: a mention in the muted #ops notifies.", "value": "1 l=m x=foo,bar q=#ops kw=", "default": "every", "conversation": {"type": "channel", "name": "#ops"}, "line": {"own": false, "mentions_self": true}, "expected": "mention"},
++    {"kind": "decide", "name": "decide-from-value-unknown-fields-chatter", "description": "Rules decoded from a value with unknown fields: chatter under l=m is silent.", "value": "1 l=m x=foo,bar q=#ops kw=", "default": "every", "conversation": {"type": "channel", "name": "#dev"}, "line": {"own": false, "mentions_self": false}, "expected": "silent"},
++    {"kind": "mentions", "name": "mentions-start", "description": "Name at the start, followed by punctuation.", "text": "luiz: hi", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-end", "description": "Name at the end.", "text": "hi luiz", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-case", "description": "The text is lowercased before matching.", "text": "Hi LUIZ!", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-at", "description": "'@' is a boundary.", "text": "@luiz look", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-prefix-of-word", "description": "A longer word doesn't match.", "text": "luizinho said hi", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-hyphen-is-word", "description": "'-' is a word character.", "text": "ask luiz-bot", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-underscore-is-word", "description": "'_' is a word character.", "text": "luiz_ is away", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-pipe-is-word", "description": "'|' is a word character.", "text": "luiz|away is away", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-hyphen-before", "description": "'-' before the name joins it to a word.", "text": "x-luiz", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-digit-is-word", "description": "Digits are word characters.", "text": "luiz2 hi", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-later-occurrence", "description": "A later occurrence on a boundary matches.", "text": "luiz-bot pinged luiz", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-in-url", "description": "Inside a URL doesn't match.", "text": "see https://luiz.example.com/", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-in-url-path", "description": "Inside a URL's path doesn't match.", "text": "see https://example.com/luiz", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-after-url", "description": "After a URL and a space matches.", "text": "https://example.com luiz", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-bare-domain", "description": "Without a scheme it isn't a URL, and '.' is a boundary.", "text": "luiz.example.com", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-non-ascii-boundary", "description": "Non-ASCII letters are word characters.", "text": "éluiz", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-non-ascii-around", "description": "Non-ASCII text around the name.", "text": "olá luiz, tudo bem?", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-non-ascii-uppercase", "description": "Non-ASCII uppercase is lowercased too, so it still joins the name.", "text": "ÉLUIZ", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-non-ascii-name", "description": "A non-ASCII name, matched after lowercasing the text.", "text": "OLÁ JOSÉ", "me": "josé", "expected": true},
++    {"kind": "mentions", "name": "mentions-empty-name", "description": "An empty name never matches.", "text": "hello", "me": "", "expected": false}
++  ]
++}
+
+From d941c9625ff51234b6cc701c8d4da5ccba823b23 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:17:48 -0500
+Subject: [PATCH 2/6] let the metadata tests' config loader apply any edit
+
+loadMetadataTestConfig loaded default.yaml with given metadata
+settings. Tests of other features need the same loader with their own
+settings, so split it into loadTestConfig, which takes an edit to the
+parsed YAML, and a wrapper with the metadata settings.
+---
+ irc/metadata_test.go | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/irc/metadata_test.go b/irc/metadata_test.go
+index 4bccabc6..1d9e3656 100644
+--- a/irc/metadata_test.go
++++ b/irc/metadata_test.go
+@@ -220,9 +220,9 @@ var (
+ 	nothing = map[string]string{}
+ )
+ 
+-// loadMetadataTestConfig loads default.yaml, with a plaintext listener
+-// standing in for its TLS ones, and the given metadata settings
+-func loadMetadataTestConfig(t *testing.T, enabled bool, prefixes ...string) (*Config, error) {
++// loadTestConfig loads default.yaml, with a plaintext listener standing in
++// for its TLS ones, after applying edit to the parsed YAML
++func loadTestConfig(t *testing.T, edit func(raw map[string]any)) (*Config, error) {
+ 	defaultYAML, err := os.ReadFile("../default.yaml")
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -234,9 +234,7 @@ func loadMetadataTestConfig(t *testing.T, enabled bool, prefixes ...string) (*Co
+ 	server := raw["server"].(map[any]any)
+ 	server["listeners"] = map[string]any{"127.0.0.1:6667": map[string]any{}}
+ 	raw["languages"].(map[any]any)["enabled"] = false
+-	metadata := raw["metadata"].(map[any]any)
+-	metadata["enabled"] = enabled
+-	metadata["private-key-prefixes"] = prefixes
++	edit(raw)
+ 	modified, err := yaml.Marshal(raw)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -248,6 +246,15 @@ func loadMetadataTestConfig(t *testing.T, enabled bool, prefixes ...string) (*Co
+ 	return LoadConfig(filename)
+ }
+ 
++// loadMetadataTestConfig loads default.yaml with the given metadata settings
++func loadMetadataTestConfig(t *testing.T, enabled bool, prefixes ...string) (*Config, error) {
++	return loadTestConfig(t, func(raw map[string]any) {
++		metadata := raw["metadata"].(map[any]any)
++		metadata["enabled"] = enabled
++		metadata["private-key-prefixes"] = prefixes
++	})
++}
++
+ func TestMetadataPrivateKeyConfig(t *testing.T) {
+ 	config, err := loadMetadataTestConfig(t, true, "example.com/private/", "secret")
+ 	if err != nil {
+
+From b1222071a1184c03c11a3596f0a4f594e0c85b3f Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:18:07 -0500
+Subject: [PATCH 3/6] add webpush.notify-rules config and its ISUPPORT token
+
+Clients that store notification rules in the `weblounge.org/notify`
+metadata key need to know whether the server applies them to pushes,
+and that the key is private: rules name the channels a user follows
+and the people whose DMs they muted.
+
+With webpush.notify-rules enabled, the config must also enable metadata
+and make the key private through metadata.private-key-prefixes, or it
+fails to load. Ergo then advertises `weblounge.org/NOTIFY=1,<a|m|n>`:
+the key's format versions it reads, and default-level, the level users
+who haven't chosen one get (every, mentions or nothing; mentions, the
+stock behaviour, when unset). Pushes don't follow the rules yet.
+---
+ default.yaml             |  10 +++
+ irc/config.go            |  34 ++++++++++-
+ irc/notify_rules_test.go | 128 +++++++++++++++++++++++++++++++++++++++
+ traditional.yaml         |  10 +++
+ 4 files changed, 181 insertions(+), 1 deletion(-)
+ create mode 100644 irc/notify_rules_test.go
+
+diff --git a/default.yaml b/default.yaml
+index b4fe5208..0ae82938 100644
+--- a/default.yaml
++++ b/default.yaml
+@@ -1213,6 +1213,16 @@ webpush:
+     # by the client reconnecting to IRC. we also detect whether the client is no longer
+     # successfully receiving push messages.
+     expiration: 14d
++    # follow each user's own notification rules, which weblounge.org clients
++    # store in the `weblounge.org/notify` metadata key, instead of pushing only
++    # direct messages and mentions of the account. this requires metadata, with a
++    # private-key-prefixes entry covering that key, and advertises the ISUPPORT
++    # token `weblounge.org/NOTIFY` so that clients know their rules apply here:
++    notify-rules:
++        enabled: false
++        # what users who haven't chosen otherwise are notified about:
++        # every (message), mentions (and direct messages), or nothing
++        default-level: mentions
+ 
+ # HTTP API. we strongly recommend leaving this disabled unless you have a specific
+ # need for it.
+diff --git a/irc/config.go b/irc/config.go
+index 40b58936..83e7c612 100644
+--- a/irc/config.go
++++ b/irc/config.go
+@@ -40,6 +40,7 @@ import (
+ 	"github.com/ergochat/ergo/irc/logger"
+ 	"github.com/ergochat/ergo/irc/modes"
+ 	"github.com/ergochat/ergo/irc/mysql"
++	"github.com/ergochat/ergo/irc/notifyrules"
+ 	"github.com/ergochat/ergo/irc/oauth2"
+ 	"github.com/ergochat/ergo/irc/passwd"
+ 	"github.com/ergochat/ergo/irc/postgresql"
+@@ -780,7 +781,12 @@ type Config struct {
+ 		Subscriber       string
+ 		MaxSubscriptions int `yaml:"max-subscriptions"`
+ 		Expiration       custime.Duration
+-		vapidKeys        *webpush.VAPIDKeys
++		NotifyRules      struct {
++			Enabled      bool
++			DefaultLevel string `yaml:"default-level"`
++			defaultLevel notifyrules.Level
++		} `yaml:"notify-rules"`
++		vapidKeys *webpush.VAPIDKeys
+ 	} `yaml:"webpush"`
+ 
+ 	Filename string
+@@ -1073,6 +1079,26 @@ func (config *Config) processExtjwt() (err error) {
+ 	return nil
+ }
+ 
++func (config *Config) processNotifyRules() (err error) {
++	notifyRules := &config.WebPush.NotifyRules
++	if !notifyRules.Enabled {
++		return nil
++	}
++	// clients only trust the server with their rules if other users can't read them
++	if !config.Metadata.Enabled || !config.Metadata.IsPrivateKey(notifyrules.MetadataKey) {
++		return fmt.Errorf("webpush.notify-rules requires metadata to be enabled, with a private-key-prefixes entry covering %s", notifyrules.MetadataKey)
++	}
++	if notifyRules.DefaultLevel == "" {
++		notifyRules.defaultLevel = notifyrules.LevelMentions
++		return nil
++	}
++	notifyRules.defaultLevel, err = notifyrules.ParseLevelName(notifyRules.DefaultLevel)
++	if err != nil {
++		return fmt.Errorf("webpush.notify-rules.default-level: %w", err)
++	}
++	return nil
++}
++
+ func (config *Config) processAPI() (err error) {
+ 	if !config.API.Enabled {
+ 		return nil
+@@ -1883,6 +1909,9 @@ func LoadConfig(filename string) (config *Config, err error) {
+ 		} else if config.WebPush.Expiration < custime.Duration(3*24*time.Hour) {
+ 			return nil, fmt.Errorf("webpush.expiration is too short (should be several days)")
+ 		}
++		if err := config.processNotifyRules(); err != nil {
++			return nil, err
++		}
+ 	} else {
+ 		config.Server.supportedCaps.Disable(caps.WebPush)
+ 		config.Server.supportedCaps.Disable(caps.SojuWebPush)
+@@ -1999,6 +2028,9 @@ func (config *Config) generateISupport() (err error) {
+ 		if config.WebPush.vapidKeys != nil {
+ 			isupport.Add("VAPID", config.WebPush.vapidKeys.PublicKeyString())
+ 		}
++		if config.WebPush.NotifyRules.Enabled {
++			isupport.Add("weblounge.org/NOTIFY", notifyrules.Version+","+config.WebPush.NotifyRules.defaultLevel.Letter())
++		}
+ 	}
+ 	isupport.Add("WHOX", "")
+ 
+diff --git a/irc/notify_rules_test.go b/irc/notify_rules_test.go
+new file mode 100644
+index 00000000..6107fc83
+--- /dev/null
++++ b/irc/notify_rules_test.go
+@@ -0,0 +1,128 @@
++// Copyright (c) 2026 Luiz Ribeiro <luizribeiro@gmail.com>
++// released under the MIT license
++
++package irc
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++const notifyISupportToken = "weblounge.org/NOTIFY"
++
++type notifyRulesTestConfig struct {
++	webpush     bool
++	metadata    bool
++	prefixes    []string
++	notifyRules map[string]any
++}
++
++func loadNotifyRulesTestConfig(t *testing.T, c notifyRulesTestConfig) (*Config, error) {
++	return loadTestConfig(t, func(raw map[string]any) {
++		metadata := raw["metadata"].(map[any]any)
++		metadata["enabled"] = c.metadata
++		metadata["private-key-prefixes"] = c.prefixes
++		webpush := raw["webpush"].(map[any]any)
++		webpush["enabled"] = c.webpush
++		webpush["notify-rules"] = c.notifyRules
++	})
++}
++
++func notifyRulesOn(defaultLevel string) notifyRulesTestConfig {
++	return notifyRulesTestConfig{
++		webpush:     true,
++		metadata:    true,
++		prefixes:    []string{"weblounge.org/"},
++		notifyRules: map[string]any{"enabled": true, "default-level": defaultLevel},
++	}
++}
++
++func TestNotifyRulesISupport(t *testing.T) {
++	for defaultLevel, expected := range map[string]string{
++		"every":    "1,a",
++		"mentions": "1,m",
++		"nothing":  "1,n",
++		"":         "1,m",
++	} {
++		config, err := loadNotifyRulesTestConfig(t, notifyRulesOn(defaultLevel))
++		if err != nil {
++			t.Fatalf("default-level %#v: %v", defaultLevel, err)
++		}
++		if token, ok := config.Server.isupport.Tokens[notifyISupportToken]; !ok || token != expected {
++			t.Errorf("default-level %#v: ISUPPORT %s=%#v, expected %#v", defaultLevel, notifyISupportToken, token, expected)
++		}
++	}
++}
++
++func TestNotifyRulesISupportAbsentWhenOff(t *testing.T) {
++	disabled := notifyRulesOn("every")
++	disabled.notifyRules = map[string]any{"enabled": false, "default-level": "every"}
++	withoutPush := notifyRulesOn("every")
++	withoutPush.webpush = false
++
++	for name, c := range map[string]notifyRulesTestConfig{"disabled": disabled, "webpush off": withoutPush} {
++		config, err := loadNotifyRulesTestConfig(t, c)
++		if err != nil {
++			t.Fatalf("%s: %v", name, err)
++		}
++		if token, ok := config.Server.isupport.Tokens[notifyISupportToken]; ok {
++			t.Errorf("%s: advertised %s=%s", name, notifyISupportToken, token)
++		}
++	}
++}
++
++func TestNotifyRulesConfigRequiresPrivateKey(t *testing.T) {
++	exactPrefix := notifyRulesOn("every")
++	exactPrefix.prefixes = []string{"weblounge.org/notify"}
++	if _, err := loadNotifyRulesTestConfig(t, exactPrefix); err != nil {
++		t.Errorf("a prefix equal to the key should cover it: %v", err)
++	}
++
++	metadataOff := notifyRulesOn("every")
++	metadataOff.metadata = false
++	otherPrefix := notifyRulesOn("every")
++	otherPrefix.prefixes = []string{"example.com/"}
++	noPrefix := notifyRulesOn("every")
++	noPrefix.prefixes = nil
++	badLevel := notifyRulesOn("all")
++
++	for name, c := range map[string]notifyRulesTestConfig{
++		"metadata off":    metadataOff,
++		"other prefix":    otherPrefix,
++		"no prefix":       noPrefix,
++		"unknown default": badLevel,
++	} {
++		if _, err := loadNotifyRulesTestConfig(t, c); err == nil || !strings.Contains(err.Error(), "webpush.notify-rules") {
++			t.Errorf("%s: expected a notify-rules error, got %v", name, err)
++		}
++	}
++}
++
++func TestNotifyRulesRehashISupport(t *testing.T) {
++	load := func(c notifyRulesTestConfig) *Config {
++		config, err := loadNotifyRulesTestConfig(t, c)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return config
++	}
++	off := notifyRulesOn("every")
++	off.notifyRules = map[string]any{"enabled": false}
++	every, nothing, disabled := load(notifyRulesOn("every")), load(notifyRulesOn("nothing")), load(off)
++
++	for _, c := range []struct {
++		name     string
++		from, to *Config
++		expected string
++	}{
++		{"enabling", disabled, every, notifyISupportToken + "=1,a"},
++		{"changing default-level", every, nothing, notifyISupportToken + "=1,n"},
++		{"disabling", every, disabled, "-" + notifyISupportToken},
++	} {
++		diff := c.from.Server.isupport.GetDifference(&c.to.Server.isupport)
++		if len(diff) != 1 || !reflect.DeepEqual(diff[0], []string{c.expected}) {
++			t.Errorf("%s: ISUPPORT changes %v, expected [[%s]]", c.name, diff, c.expected)
++		}
++	}
++}
+diff --git a/traditional.yaml b/traditional.yaml
+index 8a7b1f96..2c6fc238 100644
+--- a/traditional.yaml
++++ b/traditional.yaml
+@@ -1184,6 +1184,16 @@ webpush:
+     # by the client reconnecting to IRC. we also detect whether the client is no longer
+     # successfully receiving push messages.
+     expiration: 14d
++    # follow each user's own notification rules, which weblounge.org clients
++    # store in the `weblounge.org/notify` metadata key, instead of pushing only
++    # direct messages and mentions of the account. this requires metadata, with a
++    # private-key-prefixes entry covering that key, and advertises the ISUPPORT
++    # token `weblounge.org/NOTIFY` so that clients know their rules apply here:
++    notify-rules:
++        enabled: false
++        # what users who haven't chosen otherwise are notified about:
++        # every (message), mentions (and direct messages), or nothing
++        default-level: mentions
+ 
+ # HTTP API. we strongly recommend leaving this disabled unless you have a specific
+ # need for it.
+
+From d6c501eea0d8273dc2cd2796a48da1001033ac21 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:18:15 -0500
+Subject: [PATCH 4/6] take stateMutex to restore an always-on client's metadata
+
+AddAlwaysOnClient set the metadata loaded from the database without
+the lock, after the client was registered and joined to its channels.
+It runs at startup, before the listeners open, so nothing raced it in
+practice; but a reachable client's state belongs under stateMutex, and
+the next commit makes the restore do more. Move it into a helper that
+takes the lock, as every other metadata write does.
+---
+ irc/client.go | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/irc/client.go b/irc/client.go
+index 1b675147..97b63078 100644
+--- a/irc/client.go
++++ b/irc/client.go
+@@ -528,9 +528,19 @@ func (server *Server) AddAlwaysOnClient(account ClientAccount, channelToStatus m
+ 	}
+ 	client.rebuildPushSubscriptionCache()
+ 
+-	if len(metadata) != 0 {
+-		client.metadata = metadata
++	client.restoreMetadata(metadata)
++}
++
++// restoreMetadata sets an always-on client's stored metadata. The client is
++// registered and in its channels by then, so this takes the lock like any
++// other metadata write.
++func (client *Client) restoreMetadata(metadata map[string]string) {
++	if len(metadata) == 0 {
++		return
+ 	}
++	client.stateMutex.Lock()
++	defer client.stateMutex.Unlock()
++	client.metadata = metadata
+ }
+ 
+ func (client *Client) resizeHistory(config *Config) {
+
+From 7ae6e5f5cb7d295c9006ee3b20226007c65caf98 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:19:43 -0500
+Subject: [PATCH 5/6] cache each client's parsed notification rules
+
+Pushes will follow the rules in the `weblounge.org/notify` metadata
+key, and a busy channel line is checked against every member's rules,
+so parsing the key on each push would be wasteful. Keep the parsed rules
+on the Client instead, refreshed wherever its metadata changes: SET,
+deletion, CLEAR, keys set before registration, and the metadata loaded
+for always-on clients at startup.
+---
+ irc/client.go            |  3 +++
+ irc/getters.go           | 24 +++++++++++++++++
+ irc/notify_rules_test.go | 56 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 83 insertions(+)
+
+diff --git a/irc/client.go b/irc/client.go
+index 97b63078..201e4a89 100644
+--- a/irc/client.go
++++ b/irc/client.go
+@@ -30,6 +30,7 @@ import (
+ 	"github.com/ergochat/ergo/irc/flatip"
+ 	"github.com/ergochat/ergo/irc/history"
+ 	"github.com/ergochat/ergo/irc/modes"
++	"github.com/ergochat/ergo/irc/notifyrules"
+ 	"github.com/ergochat/ergo/irc/oauth2"
+ 	"github.com/ergochat/ergo/irc/sno"
+ 	"github.com/ergochat/ergo/irc/utils"
+@@ -130,6 +131,7 @@ type Client struct {
+ 	pushSubscriptionsExist  atomic.Uint32 // this is a cache on len(pushSubscriptions) != 0
+ 	pushQueue               pushQueue
+ 	metadata                map[string]string
++	notifyRules             notifyrules.Rules // parsed from metadata, so a push never parses
+ 	metadataThrottle        connection_limits.ThrottleDetails
+ }
+ 
+@@ -541,6 +543,7 @@ func (client *Client) restoreMetadata(metadata map[string]string) {
+ 	client.stateMutex.Lock()
+ 	defer client.stateMutex.Unlock()
+ 	client.metadata = metadata
++	client.refreshNotifyRules()
+ }
+ 
+ func (client *Client) resizeHistory(config *Config) {
+diff --git a/irc/getters.go b/irc/getters.go
+index ee01df56..74f9e14d 100644
+--- a/irc/getters.go
++++ b/irc/getters.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/ergochat/ergo/irc/connection_limits"
+ 	"github.com/ergochat/ergo/irc/languages"
+ 	"github.com/ergochat/ergo/irc/modes"
++	"github.com/ergochat/ergo/irc/notifyrules"
+ 	"github.com/ergochat/ergo/irc/utils"
+ 	"github.com/ergochat/ergo/irc/webpush"
+ )
+@@ -1002,6 +1003,9 @@ func (client *Client) SetMetadata(key string, value string, limit int) (updated
+ 	updated = !ok || value != existing
+ 	if updated {
+ 		client.metadata[key] = value
++		if key == notifyrules.MetadataKey {
++			client.refreshNotifyRules()
++		}
+ 	}
+ 	return updated, nil
+ }
+@@ -1018,6 +1022,7 @@ func (client *Client) UpdateMetadataFromPrereg(preregData map[string]string, lim
+ 
+ 	client.stateMutex.Lock()
+ 	defer client.stateMutex.Unlock()
++	defer client.refreshNotifyRules()
+ 
+ 	alwaysOn = client.registered && client.alwaysOn
+ 
+@@ -1077,6 +1082,9 @@ func (client *Client) DeleteMetadata(key string) (updated bool) {
+ 	_, updated = client.metadata[key]
+ 	if updated {
+ 		delete(client.metadata, key)
++		if key == notifyrules.MetadataKey {
++			client.refreshNotifyRules()
++		}
+ 	}
+ 	return updated
+ }
+@@ -1093,10 +1101,26 @@ func (client *Client) ClearMetadata() (oldMap map[string]string) {
+ 
+ 	oldMap = client.metadata
+ 	client.metadata = nil
++	client.refreshNotifyRules()
+ 
+ 	return oldMap
+ }
+ 
++// refreshNotifyRules must be called, with stateMutex held, whenever
++// notifyrules.MetadataKey may have changed. It runs even with
++// webpush.notify-rules off, so that a rehash enabling it finds every
++// client's rules current.
++func (client *Client) refreshNotifyRules() {
++	client.notifyRules = notifyrules.Parse(client.metadata[notifyrules.MetadataKey])
++}
++
++func (client *Client) NotifyRules() notifyrules.Rules {
++	client.stateMutex.RLock()
++	defer client.stateMutex.RUnlock()
++
++	return client.notifyRules
++}
++
+ func (client *Client) CountMetadata() int {
+ 	client.stateMutex.RLock()
+ 	defer client.stateMutex.RUnlock()
+diff --git a/irc/notify_rules_test.go b/irc/notify_rules_test.go
+index 6107fc83..c27bfdbf 100644
+--- a/irc/notify_rules_test.go
++++ b/irc/notify_rules_test.go
+@@ -7,6 +7,9 @@ import (
+ 	"reflect"
+ 	"strings"
+ 	"testing"
++	"time"
++
++	"github.com/ergochat/ergo/irc/notifyrules"
+ )
+ 
+ const notifyISupportToken = "weblounge.org/NOTIFY"
+@@ -126,3 +129,56 @@ func TestNotifyRulesRehashISupport(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestNotifyRulesCache(t *testing.T) {
++	client := newMetadataTestNetwork(t).addClient(t, "alice", "alice")
++	assertLevel := func(when string, expected notifyrules.Level) {
++		t.Helper()
++		if got := client.NotifyRules().Level; got != expected {
++			t.Errorf("%s: cached level %d, expected %d", when, got, expected)
++		}
++	}
++	set := func(key, value string) {
++		if _, err := client.SetMetadata(key, value, 10); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	assertLevel("no key", notifyrules.LevelUnset)
++	set(notifyrules.MetadataKey, "1 l=n q=#ops")
++	assertLevel("set", notifyrules.LevelNothing)
++	if !client.NotifyRules().Conversations["#ops"].Muted {
++		t.Errorf("set: #ops not muted")
++	}
++	set("weblounge.org/other", "1 l=a")
++	assertLevel("another key set", notifyrules.LevelNothing)
++	set(notifyrules.MetadataKey, "1 l=m")
++	assertLevel("changed", notifyrules.LevelMentions)
++	client.DeleteMetadata(notifyrules.MetadataKey)
++	assertLevel("deleted", notifyrules.LevelUnset)
++	set(notifyrules.MetadataKey, "1 l=n")
++	client.ClearMetadata()
++	assertLevel("cleared", notifyrules.LevelUnset)
++	client.UpdateMetadataFromPrereg(map[string]string{notifyrules.MetadataKey: "1 l=a"}, 10)
++	assertLevel("set before registration", notifyrules.LevelEvery)
++}
++
++func TestNotifyRulesAlwaysOnRestore(t *testing.T) {
++	n := newMetadataTestNetwork(t)
++	n.server.accounts.server = n.server
++	n.server.accounts.accountToClients = make(map[string][]*Client)
++	n.server.Config().Limits.NickLen = 32
++	account := ClientAccount{Name: "dora", NameCasefolded: "dora", Verified: true}
++	stored := map[string]string{notifyrules.MetadataKey: "1 l=n q=#den"}
++	lastSeen := map[string]time.Time{"": time.Now()}
++	n.server.AddAlwaysOnClient(account, nil, lastSeen, nil, nil, "", nil, stored)
++
++	dora := n.server.clients.Get("dora")
++	if dora == nil {
++		t.Fatal("always-on client not created")
++	}
++	rules := dora.NotifyRules()
++	if rules.Level != notifyrules.LevelNothing || !rules.Conversations["#den"].Muted {
++		t.Errorf("restored rules %#v, expected those of %#v", rules, stored[notifyrules.MetadataKey])
++	}
++}
+
+From cf2ae57bdfca70cea4964b41e4374fb0735956bf Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:01:13 -0500
+Subject: [PATCH 6/6] push according to each user's notification rules
+
+With webpush.notify-rules enabled, a channel line is pushed to a member
+when their rules say so, rather than only when it mentions their
+account: a channel or the whole network can be set to every message,
+mentions only, or nothing, and a muted channel still pushes mentions.
+A direct message is pushed unless the sender is muted or the network
+is set to nothing.
+
+Mentions are still matched against the account name, as before, and
+pushes keep their high urgency. With notify-rules off, pushes are
+decided exactly as before.
+---
+ irc/channel.go           |   5 +-
+ irc/client.go            |  10 +++
+ irc/handlers.go          |   4 +-
+ irc/notify_rules_test.go | 140 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 157 insertions(+), 2 deletions(-)
+
+diff --git a/irc/channel.go b/irc/channel.go
+index e5e0215c..1b25c52b 100644
+--- a/irc/channel.go
++++ b/irc/channel.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/ergochat/ergo/irc/datastore"
+ 	"github.com/ergochat/ergo/irc/history"
+ 	"github.com/ergochat/ergo/irc/modes"
++	"github.com/ergochat/ergo/irc/notifyrules"
+ 	"github.com/ergochat/ergo/irc/utils"
+ 	"github.com/ergochat/ergo/irc/webpush"
+ )
+@@ -1443,6 +1444,8 @@ func (channel *Channel) dispatchWebPush(client *Client, command, nuh, accountNam
+ 		return
+ 	}
+ 	messageText := strings.ToLower(msg.CombinedValue())
++	config := channel.server.Config()
++	conversation := notifyrules.Channel(channel.NameCasefolded())
+ 
+ 	for _, member := range channel.Members() {
+ 		if member == client {
+@@ -1456,7 +1459,7 @@ func (channel *Channel) dispatchWebPush(client *Client, command, nuh, accountNam
+ 		if account == "" {
+ 			continue
+ 		}
+-		if !webpush.IsHighlight(messageText, account) {
++		if !member.wantsPush(config, conversation, webpush.IsHighlight(messageText, account)) {
+ 			continue
+ 		}
+ 		member.dispatchPushMessage(pushMessage{
+diff --git a/irc/client.go b/irc/client.go
+index 201e4a89..4d3b2f54 100644
+--- a/irc/client.go
++++ b/irc/client.go
+@@ -2073,6 +2073,16 @@ func (client *Client) dispatchPushMessage(msg pushMessage) {
+ 	}
+ }
+ 
++// Without notify-rules, every direct message is pushed, and a channel line
++// only when it mentions the client's account, as in stock Ergo.
++func (client *Client) wantsPush(config *Config, conversation notifyrules.Conversation, mentionsSelf bool) bool {
++	if !config.WebPush.NotifyRules.Enabled {
++		return conversation.IsDirect || mentionsSelf
++	}
++	line := notifyrules.LineFacts{MentionsSelf: mentionsSelf}
++	return notifyrules.Decide(client.NotifyRules(), config.WebPush.NotifyRules.defaultLevel, conversation, line) != notifyrules.Silent
++}
++
+ func (client *Client) pushWorker() {
+ 	defer client.server.HandlePanic(nil)
+ 	defer client.pushQueue.workerLock.Unlock()
+diff --git a/irc/handlers.go b/irc/handlers.go
+index 3a9d53f1..80f77fea 100644
+--- a/irc/handlers.go
++++ b/irc/handlers.go
+@@ -32,6 +32,7 @@ import (
+ 	"github.com/ergochat/ergo/irc/history"
+ 	"github.com/ergochat/ergo/irc/jwt"
+ 	"github.com/ergochat/ergo/irc/modes"
++	"github.com/ergochat/ergo/irc/notifyrules"
+ 	"github.com/ergochat/ergo/irc/oauth2"
+ 	"github.com/ergochat/ergo/irc/sno"
+ 	"github.com/ergochat/ergo/irc/utils"
+@@ -2611,7 +2612,8 @@ func dispatchMessageToTarget(client *Client, tags map[string]string, histType hi
+ 		}
+ 		client.addHistoryItem(user, item, &details, &tDetails, config)
+ 
+-		if config.WebPush.Enabled && histType != history.Tagmsg && user.hasPushSubscriptions() && client != user {
++		if config.WebPush.Enabled && histType != history.Tagmsg && user.hasPushSubscriptions() && client != user &&
++			user.wantsPush(config, notifyrules.DirectMessage(details.nickCasefolded), false) {
+ 			pushMsgBytes, err := webpush.MakePushMessage(command, nickMaskString, accountName, tnick, message)
+ 			if err == nil {
+ 				user.dispatchPushMessage(pushMessage{
+diff --git a/irc/notify_rules_test.go b/irc/notify_rules_test.go
+index c27bfdbf..b368c7ce 100644
+--- a/irc/notify_rules_test.go
++++ b/irc/notify_rules_test.go
+@@ -9,7 +9,10 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/ergochat/ergo/irc/history"
+ 	"github.com/ergochat/ergo/irc/notifyrules"
++	"github.com/ergochat/ergo/irc/utils"
++	"github.com/ergochat/ergo/irc/webpush"
+ )
+ 
+ const notifyISupportToken = "weblounge.org/NOTIFY"
+@@ -182,3 +185,140 @@ func TestNotifyRulesAlwaysOnRestore(t *testing.T) {
+ 		t.Errorf("restored rules %#v, expected those of %#v", rules, stored[notifyrules.MetadataKey])
+ 	}
+ }
++
++type notifyRulesTestNetwork struct {
++	*metadataTestNetwork
++	sender, alice *Client
++}
++
++// newNotifyRulesTestNetwork has Bender and alice in #test, with alice's
++// pushes queued for pushesToAlice to collect instead of being sent
++func newNotifyRulesTestNetwork(t *testing.T, enabled bool, defaultLevel notifyrules.Level) *notifyRulesTestNetwork {
++	n := newMetadataTestNetwork(t)
++	config := n.server.Config()
++	config.WebPush.Enabled = true
++	config.WebPush.NotifyRules.Enabled = enabled
++	config.WebPush.NotifyRules.defaultLevel = defaultLevel
++	sender := n.addClient(t, "Bender", "bender")
++	alice := n.addClient(t, "alice", "alice")
++	alice.pushSubscriptionsExist.Store(1)
++	alice.pushQueue.workerLock.Lock()
++	return &notifyRulesTestNetwork{metadataTestNetwork: n, sender: sender, alice: alice}
++}
++
++func (n *notifyRulesTestNetwork) setAliceRules(t *testing.T, value string) {
++	if _, err := n.alice.SetMetadata(notifyrules.MetadataKey, value, 10); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (n *notifyRulesTestNetwork) pushesToAlice(t *testing.T, text string) int {
++	n.channel.dispatchWebPush(n.sender, "PRIVMSG", "Bender!u@example.com", "bender", "#test", utils.MakeMessage(text))
++	return n.drainAlicePushes(t, "#test")
++}
++
++func (n *notifyRulesTestNetwork) drainAlicePushes(t *testing.T, cftarget string) (pushes int) {
++	for {
++		select {
++		case msg := <-n.alice.pushQueue.queue:
++			if msg.urgency != webpush.UrgencyHigh || msg.cftarget != cftarget {
++				t.Errorf("unexpected push %#v", msg)
++			}
++			pushes++
++		default:
++			return
++		}
++	}
++}
++
++func TestNotifyRulesChannelPush(t *testing.T) {
++	const chatter, mention = "anyone around?", "alice: are you around?"
++	for _, c := range []struct {
++		name                         string
++		enabled                      bool
++		defaultLevel                 notifyrules.Level
++		rules                        string
++		chatterPushes, mentionPushes int
++	}{
++		{"stock", false, notifyrules.LevelUnset, "", 0, 1},
++		{"stock ignores the rules", false, notifyrules.LevelUnset, "1 l=n q=#test", 0, 1},
++		{"no key, default every", true, notifyrules.LevelEvery, "", 1, 1},
++		{"no key, default mentions", true, notifyrules.LevelMentions, "", 0, 1},
++		{"muted", true, notifyrules.LevelEvery, "1 q=#test", 0, 1},
++		{"nothing", true, notifyrules.LevelEvery, "1 l=n", 0, 0},
++		{"nothing but #test on every", true, notifyrules.LevelEvery, "1 l=n a=#test", 1, 1},
++		{"unreadable version", true, notifyrules.LevelEvery, "2 l=n", 1, 1},
++	} {
++		n := newNotifyRulesTestNetwork(t, c.enabled, c.defaultLevel)
++		if c.rules != "" {
++			n.setAliceRules(t, c.rules)
++		}
++		if got := n.pushesToAlice(t, chatter); got != c.chatterPushes {
++			t.Errorf("%s: chatter pushed %d times, expected %d", c.name, got, c.chatterPushes)
++		}
++		if got := n.pushesToAlice(t, mention); got != c.mentionPushes {
++			t.Errorf("%s: mention pushed %d times, expected %d", c.name, got, c.mentionPushes)
++		}
++	}
++}
++
++func TestNotifyRulesDirectMessagePush(t *testing.T) {
++	for _, c := range []struct {
++		name         string
++		enabled      bool
++		defaultLevel notifyrules.Level
++		rules        string
++		expected     int
++	}{
++		{"stock", false, notifyrules.LevelUnset, "", 1},
++		{"stock ignores the rules", false, notifyrules.LevelUnset, "1 l=n q=bender", 1},
++		{"no key, default every", true, notifyrules.LevelEvery, "", 1},
++		{"no key, default mentions", true, notifyrules.LevelMentions, "", 1},
++		{"no key, default nothing", true, notifyrules.LevelNothing, "", 0},
++		{"muted", true, notifyrules.LevelEvery, "1 q=bender", 0},
++		{"someone else muted", true, notifyrules.LevelEvery, "1 q=nell", 1},
++		{"nothing", true, notifyrules.LevelEvery, "1 l=n", 0},
++		{"a DM level is ignored", true, notifyrules.LevelEvery, "1 l=n a=bender", 0},
++	} {
++		n := newNotifyRulesTestNetwork(t, c.enabled, c.defaultLevel)
++		n.server.Config().History.Enabled = true
++		if c.rules != "" {
++			n.setAliceRules(t, c.rules)
++		}
++		rb := NewResponseBuffer(n.addSession(t, n.sender))
++		dispatchMessageToTarget(n.sender, nil, history.Privmsg, "PRIVMSG", "alice", utils.MakeMessage("hi alice"), rb)
++		if got := n.drainAlicePushes(t, "bender"); got != c.expected {
++			t.Errorf("%s: pushed %d times, expected %d", c.name, got, c.expected)
++		}
++	}
++}
++
++// rehash stands in for a rehash, which replaces the server's config
++func (n *notifyRulesTestNetwork) rehash(enabled bool, defaultLevel notifyrules.Level) {
++	config := *n.server.Config()
++	config.WebPush.NotifyRules.Enabled = enabled
++	config.WebPush.NotifyRules.defaultLevel = defaultLevel
++	n.server.config.Store(&config)
++}
++
++func TestNotifyRulesRehashPush(t *testing.T) {
++	const chatter = "anyone around?"
++	n := newNotifyRulesTestNetwork(t, false, notifyrules.LevelUnset)
++	n.setAliceRules(t, "1 a=#test")
++	if got := n.pushesToAlice(t, chatter); got != 0 {
++		t.Errorf("disabled: chatter pushed %d times", got)
++	}
++	n.rehash(true, notifyrules.LevelMentions)
++	if got := n.pushesToAlice(t, chatter); got != 1 {
++		t.Errorf("enabled by rehash: chatter pushed %d times, expected once by rules set before", got)
++	}
++	n.alice.DeleteMetadata(notifyrules.MetadataKey)
++	n.rehash(true, notifyrules.LevelEvery)
++	if got := n.pushesToAlice(t, chatter); got != 1 {
++		t.Errorf("default-level every: chatter pushed %d times, expected once", got)
++	}
++	n.rehash(true, notifyrules.LevelNothing)
++	if got := n.pushesToAlice(t, chatter); got != 0 {
++		t.Errorf("default-level nothing: chatter pushed %d times", got)
++	}
++}

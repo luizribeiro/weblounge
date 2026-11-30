@@ -36,5 +36,10 @@ ergochat.overrideAttrs (finalAttrs: old: {
     # per-account settings, such as notification rules, in keys only their
     # owner may read. We plan to offer it upstream.
     ./ergochat-private-metadata.patch
+    # Ergo pushes only DMs and mentions; our clients let members choose
+    # per channel, kept in their weblounge.org/notify key. Stacks on
+    # private-metadata, which keeps that key private. We plan to offer it
+    # upstream.
+    ./ergochat-notify-rules.patch
   ];
 })
