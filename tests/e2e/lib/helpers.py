@@ -37,9 +37,10 @@ def ergo_api(endpoint: str, token: str | None = None, **fields: object) -> tuple
 
 
 def register(account: str, password: str) -> str:
-    """Ergo's answer to registering account. On a loaded host Ergo can outlast its API's 10s write
-    timeout and create the account without answering; then the answer is check_auth's, once password
-    opens it."""
+    """Ergo's answer to registering account, once its API listens. On a loaded host Ergo can outlast
+    its API's 10s write timeout and create the account without answering; then the answer is
+    check_auth's, once password opens it."""
+    credenza.wait_for_open_port(8089)
     status, output = credenza.execute(ergo_api_command("ns/saregister", accountName=account, passphrase=password))
     if status == 0:
         return output.rsplit("\n", 1)[0]
