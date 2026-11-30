@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: scripts/export-ergo-patches
 # Rewrites each pkgs/ergochat-<branch>.patch from <branch> on the Ergo
-# fork, one branch per patch off the release pkgs/ergochat.nix builds.
+# fork, one branch per patch off the release pkgs/ergochat.nix builds. A
+# branch may stack on another's; its patch then holds only its own commits.
 # Push a branch to the fork before exporting it; a new patch starts as an
 # empty pkgs/ergochat-<branch>.patch.
 set -euo pipefail
@@ -25,7 +26,16 @@ done
 git -C "$repo" init -q --bare
 git -C "$repo" fetch -q --no-tags "$fork" "${refspecs[@]}"
 
+branches_below() {
+  for other in "${branches[@]}"; do
+    if [[ $other != "$1" ]] && git -C "$repo" merge-base --is-ancestor "$other" "$1"; then
+      echo "^$other"
+    fi
+  done
+}
+
 for branch in "${branches[@]}"; do
-  git -C "$repo" format-patch -q --stdout --no-signature "v$version..$branch" \
+  mapfile -t below < <(branches_below "$branch")
+  git -C "$repo" format-patch -q --stdout --no-signature "v$version..$branch" "${below[@]}" \
     >"$pkgs/ergochat-$branch.patch"
 done
