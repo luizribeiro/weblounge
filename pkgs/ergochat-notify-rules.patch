@@ -1,4 +1,4 @@
-From 890bed14e9b19a41f5a438258fe77c5e06923daf Mon Sep 17 00:00:00 2001
+From 131ef8e37dc8e21bd31317cbc922054e21233098 Mon Sep 17 00:00:00 2001
 From: Luiz Ribeiro <luizribeiro@gmail.com>
 Date: Mon, 30 Nov 2026 09:56:03 -0500
 Subject: [PATCH 1/6] add irc/notifyrules for per-account push notification
@@ -22,8 +22,8 @@ decide alike; Ergo runs its decode, decide and mention cases.
  irc/notifyrules/notifyrules.go      | 186 ++++++++++++++++++++++++++
  irc/notifyrules/notifyrules_test.go | 198 ++++++++++++++++++++++++++++
  irc/notifyrules/testdata/README.md  |  52 ++++++++
- irc/notifyrules/testdata/cases.json | 103 +++++++++++++++
- 4 files changed, 539 insertions(+)
+ irc/notifyrules/testdata/cases.json | 107 +++++++++++++++
+ 4 files changed, 543 insertions(+)
  create mode 100644 irc/notifyrules/notifyrules.go
  create mode 100644 irc/notifyrules/notifyrules_test.go
  create mode 100644 irc/notifyrules/testdata/README.md
@@ -485,10 +485,10 @@ index 00000000..54a9034d
 +(the cases avoid characters such as `İ`, whose full mapping differs).
 diff --git a/irc/notifyrules/testdata/cases.json b/irc/notifyrules/testdata/cases.json
 new file mode 100644
-index 00000000..2dc6508f
+index 00000000..e8ea003b
 --- /dev/null
 +++ b/irc/notifyrules/testdata/cases.json
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,107 @@
 +{
 +  "version": 1,
 +  "description": "Shared test cases for the weblounge.org/notify metadata key: decoding, canonical encoding, decide and mention matching. See README.md beside this file.",
@@ -574,15 +574,19 @@ index 00000000..2dc6508f
 +    {"kind": "mentions", "name": "mentions-end", "description": "Name at the end.", "text": "hi luiz", "me": "luiz", "expected": true},
 +    {"kind": "mentions", "name": "mentions-case", "description": "The text is lowercased before matching.", "text": "Hi LUIZ!", "me": "luiz", "expected": true},
 +    {"kind": "mentions", "name": "mentions-at", "description": "'@' is a boundary.", "text": "@luiz look", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-parentheses", "description": "Parentheses are boundaries.", "text": "thanks (luiz)!", "me": "luiz", "expected": true},
 +    {"kind": "mentions", "name": "mentions-prefix-of-word", "description": "A longer word doesn't match.", "text": "luizinho said hi", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-repeated-name", "description": "The name twice in one word doesn't match, though the second ends the text.", "text": "lulu", "me": "lu", "expected": false},
 +    {"kind": "mentions", "name": "mentions-hyphen-is-word", "description": "'-' is a word character.", "text": "ask luiz-bot", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-underscore-is-word", "description": "'_' is a word character.", "text": "luiz_ is away", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-pipe-is-word", "description": "'|' is a word character.", "text": "luiz|away is away", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-hyphen-before", "description": "'-' before the name joins it to a word.", "text": "x-luiz", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-digit-is-word", "description": "Digits are word characters.", "text": "luiz2 hi", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-later-occurrence", "description": "A later occurrence on a boundary matches.", "text": "luiz-bot pinged luiz", "me": "luiz", "expected": true},
++    {"kind": "mentions", "name": "mentions-after-false-match", "description": "A real mention after the name inside a longer word matches.", "text": "luizluiz: hi luiz", "me": "luiz", "expected": true},
 +    {"kind": "mentions", "name": "mentions-in-url", "description": "Inside a URL doesn't match.", "text": "see https://luiz.example.com/", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-in-url-path", "description": "Inside a URL's path doesn't match.", "text": "see https://example.com/luiz", "me": "luiz", "expected": false},
++    {"kind": "mentions", "name": "mentions-in-url-repeated", "description": "The name twice in a URL's path doesn't match.", "text": "see https://example.com/luizluiz", "me": "luiz", "expected": false},
 +    {"kind": "mentions", "name": "mentions-after-url", "description": "After a URL and a space matches.", "text": "https://example.com luiz", "me": "luiz", "expected": true},
 +    {"kind": "mentions", "name": "mentions-bare-domain", "description": "Without a scheme it isn't a URL, and '.' is a boundary.", "text": "luiz.example.com", "me": "luiz", "expected": true},
 +    {"kind": "mentions", "name": "mentions-non-ascii-boundary", "description": "Non-ASCII letters are word characters.", "text": "éluiz", "me": "luiz", "expected": false},
@@ -593,7 +597,7 @@ index 00000000..2dc6508f
 +  ]
 +}
 
-From d941c9625ff51234b6cc701c8d4da5ccba823b23 Mon Sep 17 00:00:00 2001
+From 31b1ab3fa152545f41060ff325375f7a925f4fae Mon Sep 17 00:00:00 2001
 From: Luiz Ribeiro <luizribeiro@gmail.com>
 Date: Mon, 30 Nov 2026 10:17:48 -0500
 Subject: [PATCH 2/6] let the metadata tests' config loader apply any edit
@@ -651,7 +655,7 @@ index 4bccabc6..1d9e3656 100644
  	config, err := loadMetadataTestConfig(t, true, "example.com/private/", "secret")
  	if err != nil {
 
-From b1222071a1184c03c11a3596f0a4f594e0c85b3f Mon Sep 17 00:00:00 2001
+From 7c695453b73e94181ab393a58ff61641d8fccc89 Mon Sep 17 00:00:00 2001
 From: Luiz Ribeiro <luizribeiro@gmail.com>
 Date: Mon, 30 Nov 2026 10:18:07 -0500
 Subject: [PATCH 3/6] add webpush.notify-rules config and its ISUPPORT token
@@ -925,7 +929,7 @@ index 8a7b1f96..2c6fc238 100644
  # HTTP API. we strongly recommend leaving this disabled unless you have a specific
  # need for it.
 
-From d6c501eea0d8273dc2cd2796a48da1001033ac21 Mon Sep 17 00:00:00 2001
+From c3c7d5bf1df6c92d394e20d7cfe9fb4f6c9149fc Mon Sep 17 00:00:00 2001
 From: Luiz Ribeiro <luizribeiro@gmail.com>
 Date: Mon, 30 Nov 2026 10:18:15 -0500
 Subject: [PATCH 4/6] take stateMutex to restore an always-on client's metadata
@@ -967,7 +971,7 @@ index 1b675147..97b63078 100644
  
  func (client *Client) resizeHistory(config *Config) {
 
-From 7ae6e5f5cb7d295c9006ee3b20226007c65caf98 Mon Sep 17 00:00:00 2001
+From 1515882fabd4c87e3b4f3c039895668647413240 Mon Sep 17 00:00:00 2001
 From: Luiz Ribeiro <luizribeiro@gmail.com>
 Date: Mon, 30 Nov 2026 10:19:43 -0500
 Subject: [PATCH 5/6] cache each client's parsed notification rules
@@ -1151,7 +1155,7 @@ index 6107fc83..c27bfdbf 100644
 +	}
 +}
 
-From cf2ae57bdfca70cea4964b41e4374fb0735956bf Mon Sep 17 00:00:00 2001
+From 7140221678ba3226630d235c8f5aa87ec1a4f75c Mon Sep 17 00:00:00 2001
 From: Luiz Ribeiro <luizribeiro@gmail.com>
 Date: Mon, 30 Nov 2026 10:01:13 -0500
 Subject: [PATCH 6/6] push according to each user's notification rules

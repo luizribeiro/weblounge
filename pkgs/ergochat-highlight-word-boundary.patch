@@ -1,0 +1,114 @@
+From 2bc6db532075c4ae01afe9f36c347e958bb6d6f9 Mon Sep 17 00:00:00 2001
+From: Luiz Ribeiro <luizribeiro@gmail.com>
+Date: Mon, 30 Nov 2026 10:50:28 -0500
+Subject: [PATCH] judge each highlight candidate against the whole message
+
+After a candidate failed the boundary or URL check, IsHighlight kept
+searching only the text after it, so the next candidate's left
+neighbour and the URL check saw a sliced remainder. "lulu" counted as
+mentioning "lu": the first "lu" fails on its right, and the second
+then looks like it starts the text. For the same reason
+"https://x/lulu" and "https://x/lu/lu" pushed a highlight although
+the name only appears inside a URL.
+
+Keep the whole text and only move the search start, one rune past
+each rejected candidate, so overlapping occurrences are judged too.
+Real mentions match as before.
+---
+ irc/webpush/highlight.go      |  8 +++--
+ irc/webpush/highlight_test.go | 57 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+), 2 deletions(-)
+ create mode 100644 irc/webpush/highlight_test.go
+
+diff --git a/irc/webpush/highlight.go b/irc/webpush/highlight.go
+index a189ce88..6d25447c 100644
+--- a/irc/webpush/highlight.go
++++ b/irc/webpush/highlight.go
+@@ -43,11 +43,14 @@ func IsHighlight(text, nick string) bool {
+ 		return false
+ 	}
+ 
++	// neighbours and the URI check need the full text around each match
++	start := 0
+ 	for {
+-		i := strings.Index(text, nick)
++		i := strings.Index(text[start:], nick)
+ 		if i < 0 {
+ 			return false
+ 		}
++		i += start
+ 
+ 		left, _ := utf8.DecodeLastRuneInString(text[:i])
+ 		right, _ := utf8.DecodeRuneInString(text[i+len(nick):])
+@@ -55,6 +58,7 @@ func IsHighlight(text, nick string) bool {
+ 			return true
+ 		}
+ 
+-		text = text[i+len(nick):]
++		_, size := utf8.DecodeRuneInString(text[i:])
++		start = i + size
+ 	}
+ }
+diff --git a/irc/webpush/highlight_test.go b/irc/webpush/highlight_test.go
+new file mode 100644
+index 00000000..685b52cf
+--- /dev/null
++++ b/irc/webpush/highlight_test.go
+@@ -0,0 +1,57 @@
++package webpush
++
++import "testing"
++
++func TestIsHighlight(t *testing.T) {
++	testCases := []struct {
++		text string
++		nick string
++		want bool
++	}{
++		{"lu", "lu", true},
++		{"lu: hi", "lu", true},
++		{"hi lu", "lu", true},
++		{"hi lu!", "lu", true},
++		{"(lu) hi", "lu", true},
++		{"thanks lu, bye", "lu", true},
++		{"@lu hi", "lu", true},
++		{"hi lú", "lu", false},
++		{"é lu é", "lu", true},
++		{"élu", "lu", false},
++		{"lué", "lu", false},
++		{"olá josé!", "josé", true},
++		{"josézinho", "josé", false},
++		{"", "lu", false},
++		{"hi", "", false},
++
++		{"lulu", "lu", false},
++		{"lulu: hi", "lu", false},
++		{"lulul", "lu", false},
++		{"blu", "lu", false},
++		{"lu2", "lu", false},
++		{"lu-lu", "lu", false},
++		{"lu_lu", "lu", false},
++		{"lu|lu", "lu", false},
++		{"lu|away", "lu", false},
++
++		{"lulu: hi lu", "lu", true},
++		{"lu-lu lu", "lu", true},
++
++		{"https://x/lu", "lu", false},
++		{"see https://x/lu ok", "lu", false},
++		{"https://x/lulu", "lu", false},
++		{"https://x/lu/lu", "lu", false},
++		{"https://lu.example/lu?q=lu#lu", "lu", false},
++		{"https://x/lu lu", "lu", true},
++		{"https://x/lulu, lu", "lu", true},
++
++		{"x^^^", "^^", true},
++		{"x^^y", "^^", false},
++	}
++
++	for _, tc := range testCases {
++		if got := IsHighlight(tc.text, tc.nick); got != tc.want {
++			t.Errorf("IsHighlight(%q, %q) = %v, want %v", tc.text, tc.nick, got, tc.want)
++		}
++	}
++}

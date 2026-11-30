@@ -238,3 +238,10 @@ with subtest("rules in a format Ergo doesn't know fall back to every message"):
     set_doras_rules("2 l=n")
     bob_says("#lounge :chatter")
     assert_pushes_to_dora(9)
+
+with subtest("on mentions only, a name inside a longer word or a URL isn't a mention, but one after it is"):
+    set_doras_rules("1 l=m")
+    bob_says("#den :doradora, what a word", "#den :see https://example.com/doradora")
+    assert_pushes_to_dora(9)
+    bob_says("#den :not doradora: you, dora")
+    assert_pushes_to_dora(10)
