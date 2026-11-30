@@ -158,6 +158,12 @@ in
         enabled = true;
         subscriber = "https://${domain}";
         max-subscriptions = 10;
+        # Members hear of every message until they choose quieter rules,
+        # so the lounge stays lively.
+        notify-rules = {
+          enabled = true;
+          default-level = "every";
+        };
       };
       api = {
         enabled = true;

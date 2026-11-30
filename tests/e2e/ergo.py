@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -154,3 +155,86 @@ with subtest("a member's weblounge.org/ metadata reaches only their own connecti
     # Ergo sends bob alice's changes in order, so a leaked notify would come before url.
     client.wait_until_succeeds("grep -q ' 761 \\* alice url ' /tmp/bob.log", timeout=30)
     assert "highlights-only" not in client.succeed("cat /tmp/bob.log")
+
+dora: Account = {"account": "dora", "password": "a-quiet-corner"}
+pushes_log = "/var/log/nginx/pushes.log"
+
+
+def pushes_to_dora() -> int:
+    return int(client.succeed(f"grep -c 'POST /dora ' {pushes_log} || true"))
+
+
+def assert_pushes_to_dora(expected: int) -> None:
+    """Waits for dora's phone to have had expected pushes in all, then makes sure no more follow."""
+    client.wait_until_succeeds(f"test $(grep -c 'POST /dora ' {pushes_log}) -ge {expected}", timeout=60)
+    time.sleep(3)
+    assert pushes_to_dora() == expected, client.succeed(f"cat {pushes_log}")
+
+
+def set_doras_rules(value: str) -> None:
+    reply = irc(f"METADATA * SET {notify} :{value}", **dora)
+    assert re.search(rf" 761 dora dora {notify} private :?{re.escape(value)}$", reply, re.M), reply
+
+
+def bob_says(*lines: str) -> None:
+    irc(*[f"PRIVMSG {line}" for line in lines], **bob)
+
+
+with subtest("ISUPPORT tells clients that Ergo pushes by their notification rules, every message by default"):
+    register(**dora)
+    session = irc("JOIN #den", f"WEBPUSH REGISTER https://push.test/dora {keys}", **dora)
+    assert re.search(r" 005 dora .*\bweblounge\.org/NOTIFY=1,a\b", session), session
+    assert " WEBPUSH REGISTER https://push.test/dora " in session, session
+    irc("JOIN #den", **bob)
+
+with subtest("registering a device pings it once"):
+    assert_pushes_to_dora(1)
+
+with subtest("with no rules, a member's devices hear of every line in their channels, and of DMs"):
+    bob_says("#lounge :anyone around?")
+    assert_pushes_to_dora(2)
+    bob_says("dora :hi dora")
+    assert_pushes_to_dora(3)
+
+with subtest("a muted channel's chatter doesn't push, but a mention there does"):
+    set_doras_rules("1 q=#lounge")
+    bob_says("#lounge :just chatting")
+    assert_pushes_to_dora(3)
+    bob_says("#lounge :dora: are you around?")
+    assert_pushes_to_dora(4)
+
+with subtest("a muted DM doesn't push"):
+    set_doras_rules("1 q=bob")
+    bob_says("dora :psst")
+    assert_pushes_to_dora(4)
+
+with subtest("on mentions only, chatter doesn't push, but mentions and DMs do"):
+    set_doras_rules("1 l=m")
+    bob_says("#den :chatter")
+    assert_pushes_to_dora(4)
+    bob_says("#den :dora: a mention")
+    assert_pushes_to_dora(5)
+    bob_says("dora :a DM")
+    assert_pushes_to_dora(6)
+
+silenced_by_nothing = ["dora :hello?", "#lounge :dora: hello?"]
+
+with subtest("nothing silences DMs and mentions, while a channel on every still pushes its chatter"):
+    set_doras_rules("1 l=n a=#den")
+    bob_says(*silenced_by_nothing)
+    assert_pushes_to_dora(6)
+    bob_says("#den :den chatter")
+    assert_pushes_to_dora(7)
+
+with subtest("a member's rules still apply after Ergo restarts"):
+    credenza.succeed("systemctl restart ergochat")
+    credenza.wait_for_open_port(6697)
+    bob_says(*silenced_by_nothing)
+    assert_pushes_to_dora(7)
+    bob_says("#den :den chatter")
+    assert_pushes_to_dora(8)
+
+with subtest("rules in a format Ergo doesn't know fall back to every message"):
+    set_doras_rules("2 l=n")
+    bob_says("#lounge :chatter")
+    assert_pushes_to_dora(9)

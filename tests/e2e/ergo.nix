@@ -23,7 +23,10 @@ vmTest {
         onlySSL = true;
         sslCertificate = "${certificates}/${pushService}/cert.pem";
         sslCertificateKey = "${certificates}/${pushService}/key.pem";
-        locations."/".return = "201";
+        locations."/" = {
+          return = "201";
+          extraConfig = "access_log /var/log/nginx/pushes.log;";
+        };
       };
     };
   };
