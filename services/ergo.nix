@@ -159,9 +159,11 @@ in
         subscriber = "https://${domain}";
         max-subscriptions = 10;
         # Members hear of every message until they choose quieter rules,
-        # so the lounge stays lively.
+        # so the lounge stays lively. Off until our apps let members choose
+        # them: on, every member with push would hear every line with no way
+        # to turn it down.
         notify-rules = {
-          enabled = true;
+          enabled = false;
           default-level = "every";
         };
       };
