@@ -12,7 +12,6 @@ vmTest {
     security.pki.certificateFiles = [ "${certificates}/ca.pem" ];
     networking.hosts.${pushAddress} = [ pushService ];
     networking.interfaces.eth1.ipv4.routes = [{ address = pushAddress; prefixLength = 32; }];
-    weblounge.ergo.settings.webpush.notify-rules.enabled = pkgs.lib.mkForce true;
   };
 
   client = {
