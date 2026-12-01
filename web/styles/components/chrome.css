@@ -2,6 +2,7 @@
 
 body {
   --gutter: clamp(16px, 4vw, 32px);
+  --column: min(100% - 2 * var(--gutter), 64rem);
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -12,7 +13,7 @@ body {
 .page,
 .site-footer {
   box-sizing: border-box;
-  width: min(100% - 2 * var(--gutter), 64rem);
+  width: var(--column);
   margin-inline: auto;
 }
 
