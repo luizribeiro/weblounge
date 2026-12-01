@@ -1,6 +1,8 @@
 /* Weblounge's Mac app shows members' pages in a window without a title
    bar, its traffic lights over the top-left corner. The header stretches
-   across the window to drag it by, and keeps its links clear of them. */
+   across the window to drag it by, and keeps its links clear of them. As
+   in a native window, the interface's words aren't for selecting: only
+   what members type and copy is, values, commands, guides and rules. */
 
 .mac-app .site-header {
   --traffic-lights: 84px;
@@ -22,4 +24,15 @@
       clip-path: inset(50%);
     }
   }
+}
+
+.mac-app body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.mac-app
+  :is(input, textarea, code, pre, .prose, .steps p, .help-article :is(p, li)) {
+  -webkit-user-select: text;
+  user-select: text;
 }
