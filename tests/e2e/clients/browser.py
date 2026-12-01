@@ -34,12 +34,13 @@ def collect_errors(page, errors):
 
 
 @contextmanager
-def browsing(expected_errors=(), notifications=False, webkit=False):
+def browsing(expected_errors=(), notifications=False, webkit=False, user_agent=None):
     """expected_errors: substrings of console errors the caller provokes.
     notifications: run full Chromium, whose notification permission starts
     at "default" and can be granted; the headless shell always denies it.
     webkit: run WebKit, Safari's engine, which finds credenza by the names
-    a test with `webkit = true;` puts in /etc/hosts."""
+    a test with `webkit = true;` puts in /etc/hosts.
+    user_agent: what the browser says it is, instead of its own."""
     errors = []
     with sync_playwright() as playwright:
         if webkit:
@@ -49,7 +50,7 @@ def browsing(expected_errors=(), notifications=False, webkit=False):
                 channel="chromium" if notifications else None,
                 args=["--host-resolver-rules=MAP *.weblounge.org credenza"],
             )
-        page = browser.new_page(ignore_https_errors=True)
+        page = browser.new_page(ignore_https_errors=True, user_agent=user_agent)
         page.set_default_timeout(TIMEOUT_MS)
         expect.set_options(timeout=TIMEOUT_MS)
         collect_errors(page, errors)
@@ -60,12 +61,16 @@ def browsing(expected_errors=(), notifications=False, webkit=False):
         raise SystemExit("page errors:\n" + "\n".join(errors))
 
 
+def sign_in(page, nick, password):
+    page.goto(f"{MEMBERS}/signin")
+    page.fill("#nick", nick)
+    page.fill("#password", password)
+    page.click("button[type=submit]")
+    page.wait_for_url(f"{MEMBERS}/")
+
+
 @contextmanager
 def signed_in(nick, password, expected_errors=(), notifications=False):
     with browsing(expected_errors, notifications) as page:
-        page.goto(f"{MEMBERS}/signin")
-        page.fill("#nick", nick)
-        page.fill("#password", password)
-        page.click("button[type=submit]")
-        page.wait_for_url(f"{MEMBERS}/")
+        sign_in(page, nick, password)
         yield page
