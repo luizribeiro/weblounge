@@ -250,6 +250,10 @@ with subtest("in a browser, at a phone's width and a desktop's, the Account tab 
     result = client.succeed(f"account-browser dana {shlex.quote(password)} 2>&1")
     assert "the Account tab fits, and its save button and password field follow changes" in result, result
 
+with subtest("in the Mac app, at a phone's width and a desktop's, the header is a strip to drag the window by"):
+    result = client.succeed(f"mac-app-browser dana {shlex.quote(password)} 2>&1")
+    assert "the Mac app's pages have a strip to drag the window by, clear of the traffic lights" in result, result
+
 with subtest("the invite tree lists a new member under whoever invited them"):
     confirm_email("Dana")
     _, link = browser.create_invite()

@@ -1,0 +1,25 @@
+/* Weblounge's Mac app shows members' pages in a window without a title
+   bar, its traffic lights over the top-left corner. The header stretches
+   across the window to drag it by, and keeps its links clear of them. */
+
+.mac-app .site-header {
+  --traffic-lights: 84px;
+  --column-inset: calc((100% - var(--column)) / 2);
+  width: auto;
+  margin-inline: 0;
+  padding-inline: max(var(--traffic-lights), var(--column-inset))
+    var(--column-inset);
+
+  /* Past the traffic lights, a narrow window has room for the session
+     only beside the mark; the wordmark stays the link's name. */
+  @media (max-width: 30rem) {
+    & .brand {
+      gap: 0;
+    }
+
+    & .brand-wordmark {
+      width: 1px;
+      clip-path: inset(50%);
+    }
+  }
+}

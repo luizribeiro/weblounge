@@ -6,6 +6,7 @@
 @import "./components/form.css";
 @import "./components/card.css";
 @import "./components/chair.css";
+@import "./components/mac-app.css";
 
 /* On phones the felt reads as noise and seams against the iOS app's solid
    status-bar bands, so members' pages stay plain there. */

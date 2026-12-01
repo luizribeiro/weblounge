@@ -10,6 +10,7 @@ use crate::{MAC, Site, body_text};
 const APP: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) weblounge-macos-app/0.4.0+3";
 const IN_APP: &str = r#"<html lang="en" class="mac-app">"#;
 const IN_BROWSER: &str = r#"<html lang="en">"#;
+const DRAG_STRIP: &str = r#"<header class="site-header" data-tauri-drag-region="deep">"#;
 
 impl Site {
     /// The page at `path`, as a browser that says it's `user_agent` sees it.
@@ -27,6 +28,7 @@ async fn the_app_gets_its_pages_marked() {
     let site = Site::start().await;
     let page = site.page_on("/signin", None, APP).await;
     assert!(page.contains(IN_APP), "{page}");
+    assert!(page.contains(DRAG_STRIP), "{page}");
 }
 
 #[tokio::test]
@@ -35,6 +37,7 @@ async fn browsers_get_the_same_page_as_ever() {
     let safari = site.page_on("/signin", None, MAC).await;
     assert!(safari.contains(IN_BROWSER), "{safari}");
     assert!(!safari.contains("mac-app"), "{safari}");
+    assert!(!safari.contains("data-tauri-drag-region"), "{safari}");
     let without_agent = body_text(site.get("/signin", None).await).await;
     assert_eq!(safari, without_agent);
 }
@@ -47,6 +50,7 @@ async fn members_pages_and_error_pages_are_marked_in_the_app_too() {
     for path in ["/help", "/no-such-page"] {
         let page = site.page_on(path, Some(&cookie), APP).await;
         assert!(page.contains(IN_APP), "{path}: {page}");
+        assert!(page.contains(DRAG_STRIP), "{path}: {page}");
         assert!(page.contains("Sign out"), "{path}: {page}");
     }
 }

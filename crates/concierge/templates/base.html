@@ -12,7 +12,7 @@
     <script src="{{ layout.assets.url("members.js")? }}" defer></script>
   </head>
   <body>
-    <header class="site-header">
+    <header class="site-header"{% if layout.in_mac_app %} data-tauri-drag-region="deep"{% endif %}>
       <a class="brand" href="/">
         <svg class="brand-mark" viewBox="0 0 16 16" aria-hidden="true">
           <use href="{{ layout.assets.url("favicon.svg")? }}#mark"/>
