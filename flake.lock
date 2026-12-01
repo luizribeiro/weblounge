@@ -512,11 +512,11 @@
         "weblounge-client-previous": "weblounge-client-previous"
       },
       "locked": {
-        "lastModified": 1796074747,
-        "narHash": "sha256-cXdVKVfvZf5iYyI2rN/vHPkcEKndzYK2C0r23CiOf3c=",
+        "lastModified": 1796123844,
+        "narHash": "sha256-Lfq/2cDvi8BSmJ2BV42yYtyeEN8RI7ULEUv/F4faLHc=",
         "owner": "luizribeiro",
         "repo": "weblounge-client",
-        "rev": "a782838a4c6bfc01a52b4f2ef7991a8c546fe87a",
+        "rev": "6ca1159551371bd62033684d6a63228399d5eecd",
         "type": "github"
       },
       "original": {
