@@ -34,6 +34,7 @@ use crate::{
     assets::Assets,
     auth::Visitor,
     db::{self, Member},
+    mac_app,
 };
 use verify::Unconfirmed;
 
@@ -45,13 +46,14 @@ pub const ERGO_UNAVAILABLE: &str =
     "Can't reach the chat server. Nothing changed; try again in a minute.";
 
 /// What the shared layout around every page needs: the assets it links,
-/// who to greet in the header, which of their tabs is open and whether to
-/// remind them to confirm their email.
+/// who to greet in the header, which of their tabs is open, whether to
+/// remind them to confirm their email and whether it's in the Mac app.
 pub struct Layout<'a> {
     pub assets: &'a Assets,
     pub nick: Option<&'a str>,
     tab: Option<Tab>,
     pub unconfirmed: Option<Unconfirmed>,
+    pub in_mac_app: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -61,6 +63,7 @@ impl<'a> Layout<'a> {
             nick,
             tab: None,
             unconfirmed: None,
+            in_mac_app: mac_app::in_app(),
         }
     }
 

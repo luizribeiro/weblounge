@@ -13,6 +13,7 @@ mod help;
 mod home;
 mod invite;
 mod invites;
+mod mac_app;
 mod oauth;
 mod pages;
 mod password;

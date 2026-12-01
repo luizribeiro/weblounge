@@ -1,6 +1,6 @@
 {%- import "components.html" as components -%}
 <!doctype html>
-<html lang="en">
+<html lang="en"{% if layout.in_mac_app %} class="mac-app"{% endif %}>
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">

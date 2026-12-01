@@ -19,6 +19,7 @@ use crate::{
     cors, csrf,
     db::Db,
     house::HouseAccounts,
+    mac_app,
     oauth::{IntrospectionSecrets, WebClients},
     origin::{FilesOrigin, SiteOrigin},
     rate_limit::{AddressLimiter, Limiter, MailLimiter, UploadLimiter},
@@ -220,7 +221,8 @@ pub fn router(app: App) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             routes::error_pages,
-        ));
+        ))
+        .layer(middleware::from_fn(mac_app::detect));
     // The web clients call these from their own origins, so they sit
     // outside the guard for our pages; the token endpoint takes posts from
     // those origins alone, and PKCE and single-use codes protect it.
