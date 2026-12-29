@@ -36,7 +36,7 @@
     # URL, so updating the beta client leaves its source where it is. It
     # builds with beta's toolchain, so the lock carries one copy of it.
     weblounge-client-release = {
-      url = "github:luizribeiro/weblounge-client/3d4cb9e06adafe2c3fe25c750063b186085bdae6";
+      url = "github:luizribeiro/weblounge-client/1377090ebddc11e2a0875e06e29ed6378c73c89e";
       inputs.crane.follows = "weblounge-client/crane";
       inputs.flake-utils.follows = "weblounge-client/flake-utils";
       inputs.git-hooks.follows = "weblounge-client/git-hooks";
